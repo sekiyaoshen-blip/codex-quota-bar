@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+import signal
 import sqlite3
 import subprocess
 import sys
@@ -26,7 +27,32 @@ def model_for(provider, model):
     return TARGETS[provider][1]
 
 
-def migrate(home, target, switch_config=True, now=None):
+def run_config_switch(script, target, home, timeout):
+    command = ['/bin/bash', str(script), target]
+    with subprocess.Popen(command, env=dict(os.environ, CODEX_HOME=str(home)),
+                          stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                          text=True, start_new_session=True) as process:
+        try:
+            stdout, stderr = process.communicate(timeout=timeout)
+        except BaseException:
+            # Stop descendants before restoring config; otherwise a timed-out
+            # shell's child could overwrite the restored files later.
+            try:
+                os.killpg(process.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            process.communicate()
+            raise
+        return subprocess.CompletedProcess(command, process.returncode, stdout, stderr)
+
+
+def migrate(home, target, switch_config=True, now=None, timeout=180):
+    deadline = time.monotonic() + timeout
+
+    def check_deadline():
+        if time.monotonic() >= deadline:
+            raise TimeoutError('渠道切换超时，已取消并恢复原配置')
+
     provider, _ = TARGETS[target]
     home = Path(home).resolve()
     database = home / 'state_5.sqlite'
@@ -51,6 +77,7 @@ def migrate(home, target, switch_config=True, now=None):
             AND source IN ('cli', 'vscode', 'exec', 'appServer')''',
             ((time.time() if now is None else now) - 7 * 86400,)).fetchall()
         for row in rows:
+            check_deadline()
             path = Path(row['rollout_path']).resolve()
             if not path.is_relative_to(home / 'sessions') or not path.is_file():
                 raise RuntimeError('会话文件不在本机 sessions 目录或已丢失：' + row['id'])
@@ -68,7 +95,12 @@ def migrate(home, target, switch_config=True, now=None):
                 staged_path = scratch / (row['id'] + '.new')
                 with staged_path.open('wb') as output:
                     output.write(new_line)
-                    shutil.copyfileobj(source, output, length=1024 * 1024)
+                    while True:
+                        check_deadline()
+                        chunk = source.read(1024 * 1024)
+                        if not chunk:
+                            break
+                        output.write(chunk)
                     output.flush()
                     os.fsync(output.fileno())
                 shutil.copystat(path, staged_path)
@@ -79,6 +111,7 @@ def migrate(home, target, switch_config=True, now=None):
             connection.execute('SELECT rollout_byte_offset, rollout_end_byte_offset FROM history.thread_turns LIMIT 0')
             connection.execute('SELECT next_rollout_byte_offset FROM history.thread_history_projection_state LIMIT 0')
         if switch_config:
+            check_deadline()
             for name in ('config.toml', 'auth.json'):
                 path = home / name
                 backup = scratch / name
@@ -88,13 +121,13 @@ def migrate(home, target, switch_config=True, now=None):
                 else:
                     config_backups[path] = None
             config_changed = True
-            result = subprocess.run(['/bin/bash', str(script), target],
-                                    env=dict(os.environ, CODEX_HOME=str(home)),
-                                    capture_output=True, text=True, timeout=60)
+            result = run_config_switch(script, target, home,
+                                       timeout=max(0.1, min(60, deadline - time.monotonic())))
             if result.returncode:
                 raise RuntimeError(result.stderr.strip() or '默认渠道切换失败')
 
         for row, path, staged_path, delta, model in staged:
+            check_deadline()
             original = scratch / (row['id'] + '.original')
             # Keep the live path present until the atomic replacement succeeds.
             try:
@@ -117,6 +150,7 @@ def migrate(home, target, switch_config=True, now=None):
                 connection.execute('''UPDATE history.thread_history_projection_state
                     SET next_rollout_byte_offset=next_rollout_byte_offset+?
                     WHERE thread_id=? AND next_rollout_byte_offset>0''', (delta, row['id']))
+        check_deadline()
         connection.commit()
         return {'eligible': len(rows), 'changed': len(staged), 'provider': provider}
     except BaseException:

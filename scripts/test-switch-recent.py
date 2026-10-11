@@ -3,6 +3,7 @@ import json
 from pathlib import Path
 import sqlite3
 import tempfile
+import time
 import subprocess
 import unittest
 from unittest.mock import patch
@@ -105,7 +106,7 @@ class MigrationTests(unittest.TestCase):
             config.write_text('changed')
             auth.write_text('changed')
             return subprocess.CompletedProcess(args,1,'','injected config failure')
-        with patch.object(migration.subprocess,'run',side_effect=fail):
+        with patch.object(migration,'run_config_switch',side_effect=fail):
             with self.assertRaises(RuntimeError):
                 migration.migrate(self.home,'felixxxxx',True,self.now)
         self.assertEqual(config.read_text(),'original')
@@ -114,7 +115,7 @@ class MigrationTests(unittest.TestCase):
 
     def test_invalid_record_cancels_before_switch(self):
         self.add('recent').write_text('{"type":"unknown"}\n')
-        with patch.object(migration.subprocess,'run') as run:
+        with patch.object(migration,'run_config_switch') as run:
             with self.assertRaises(RuntimeError):
                 migration.migrate(self.home,'felixxxxx',True,self.now)
             run.assert_not_called()
@@ -125,6 +126,63 @@ class MigrationTests(unittest.TestCase):
             with patch.object(migration.subprocess,'run',return_value=result):
                 with self.assertRaises(RuntimeError):
                     migration.wait_for_database_release(self.home,timeout=0)
+
+    def test_expired_deadline_does_not_change_files(self):
+        path = self.add('recent')
+        with self.assertRaises(TimeoutError):
+            migration.migrate(self.home, 'deepseek', False, self.now, timeout=0)
+        self.assertEqual(path.read_bytes(), self.originals['recent'])
+        self.assertEqual(list(self.home.glob('quota-channel-*')), [])
+
+    def test_deadline_after_replacement_rolls_back_config_history_and_files(self):
+        path = self.add('recent')
+        config = self.home / 'config.toml'
+        auth = self.home / 'auth.json'
+        config.write_text('original')
+        auth.write_text('original login')
+        clock = [0]
+        replace = migration.os.replace
+        def switch(*args, **kwargs):
+            config.write_text('changed')
+            auth.write_text('changed')
+            return subprocess.CompletedProcess(args, 0, '', '')
+        def expire_after_replace(source, destination):
+            replace(source, destination)
+            if str(source).endswith('.new'):
+                clock[0] = 181
+        with patch.object(migration.time, 'monotonic', side_effect=lambda: clock[0]), \
+             patch.object(migration, 'run_config_switch', side_effect=switch), \
+             patch.object(migration.os, 'replace', side_effect=expire_after_replace):
+            with self.assertRaises(TimeoutError):
+                migration.migrate(self.home, 'deepseek', True, self.now)
+        self.assertEqual(path.read_bytes(), self.originals['recent'])
+        self.assertEqual(config.read_text(), 'original')
+        self.assertEqual(auth.read_text(), 'original login')
+        self.assertEqual(self.db.execute('SELECT model_provider,model FROM threads').fetchone(),
+                         ('openai', 'gpt-5.6-sol'))
+        offset, end = self.hist.execute('SELECT rollout_byte_offset,rollout_end_byte_offset FROM thread_turns').fetchone()
+        self.assertEqual(path.read_bytes()[offset:end], self.originals['recent'].split(b'\n', 1)[1])
+        self.assertEqual(list(self.home.glob('quota-channel-*')), [])
+
+    def test_config_timeout_stops_children_before_rollback(self):
+        path = self.add('recent')
+        config = self.home / 'config.toml'
+        config.write_text('original')
+        script = self.home / 'skills/model-switch/scripts/codex-switch.sh'
+        script.parent.mkdir(parents=True)
+        script.write_text('''#!/bin/bash
+printf changed > "$CODEX_HOME/config.toml"
+printf started > "$CODEX_HOME/started"
+(sleep 0.5; printf late-write > "$CODEX_HOME/config.toml") &
+wait
+''')
+        with self.assertRaises(subprocess.TimeoutExpired):
+            migration.migrate(self.home, 'deepseek', True, self.now, timeout=0.2)
+        self.assertTrue((self.home / 'started').exists())
+        time.sleep(0.6)
+        self.assertEqual(config.read_text(), 'original')
+        self.assertEqual(path.read_bytes(), self.originals['recent'])
+        self.assertEqual(list(self.home.glob('quota-channel-*')), [])
 
 
 if __name__ == '__main__': unittest.main()

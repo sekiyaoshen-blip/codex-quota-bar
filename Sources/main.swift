@@ -99,6 +99,63 @@ enum LocalExecutable {
     }
 }
 
+enum CapturedProcess {
+    struct Output {
+        let status: Int32
+        let stdout: String
+        let stderr: String
+    }
+
+    // Regular files cannot fill a pipe buffer while the parent waits for exit.
+    // Keep the files private and bound the amount read back into memory.
+    static func run(_ process: Process, timeout: TimeInterval? = nil) throws -> Output {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("quota-process-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false,
+                                                attributes: [.posixPermissions: 0o700])
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let stdoutURL = directory.appendingPathComponent("stdout")
+        let stderrURL = directory.appendingPathComponent("stderr")
+        for url in [stdoutURL, stderrURL] {
+            guard FileManager.default.createFile(atPath: url.path, contents: nil,
+                                                 attributes: [.posixPermissions: 0o600]) else {
+                throw CocoaError(.fileWriteUnknown)
+            }
+        }
+        let stdout = try FileHandle(forWritingTo: stdoutURL)
+        let stderr = try FileHandle(forWritingTo: stderrURL)
+        defer { try? stdout.close(); try? stderr.close() }
+        process.standardOutput = stdout
+        process.standardError = stderr
+        process.standardInput = FileHandle.nullDevice
+        try process.run()
+        if let timeout {
+            let deadline = ProcessInfo.processInfo.systemUptime + timeout
+            while process.isRunning && ProcessInfo.processInfo.systemUptime < deadline {
+                Thread.sleep(forTimeInterval: 0.05)
+            }
+            if process.isRunning {
+                process.terminate()
+                let grace = ProcessInfo.processInfo.systemUptime + 1
+                while process.isRunning && ProcessInfo.processInfo.systemUptime < grace {
+                    Thread.sleep(forTimeInterval: 0.05)
+                }
+                if process.isRunning { kill(process.processIdentifier, SIGKILL) }
+                process.waitUntilExit()
+                throw NSError(domain: "QuotaProcess", code: 1,
+                              userInfo: [NSLocalizedDescriptionKey: "读取渠道超时，将自动重试"])
+            }
+        }
+        process.waitUntilExit()
+        func read(_ url: URL) throws -> String {
+            let handle = try FileHandle(forReadingFrom: url)
+            defer { try? handle.close() }
+            return String(decoding: try handle.read(upToCount: 1_048_576) ?? Data(), as: UTF8.self)
+        }
+        return try Output(status: process.terminationStatus, stdout: read(stdoutURL), stderr: read(stderrURL))
+    }
+}
+
 final class CodexProviderSwitcher {
     enum SwitchError: LocalizedError {
         case missingScript
@@ -162,8 +219,6 @@ final class CodexProviderSwitcher {
             }
 
             let process = Process()
-            let output = Pipe()
-            let errors = Pipe()
             process.executableURL = URL(fileURLWithPath: "/bin/bash")
             process.arguments = [script.path, command]
             if migrateRecent {
@@ -175,24 +230,14 @@ final class CodexProviderSwitcher {
                 process.executableURL = python
                 process.arguments = [helper.path, command]
             }
-            process.standardOutput = output
-            process.standardError = errors
             do {
-                try process.run()
-                process.waitUntilExit()
-                let stdout = String(
-                    data: output.fileHandleForReading.readDataToEndOfFile(),
-                    encoding: .utf8
-                ) ?? ""
-                let stderr = String(
-                    data: errors.fileHandleForReading.readDataToEndOfFile(),
-                    encoding: .utf8
-                ) ?? ""
+                // Mutating migrations enforce their own deadline and roll back safely.
+                let captured = try CapturedProcess.run(process, timeout: migrateRecent ? nil : 10)
                 let result: Result<String, Error>
-                if process.terminationStatus == 0 {
-                    result = .success(stdout)
+                if captured.status == 0 {
+                    result = .success(captured.stdout)
                 } else {
-                    let message = stderr.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let message = captured.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
                     result = .failure(SwitchError.failed(message.isEmpty ? "切换失败" : message))
                 }
                 DispatchQueue.main.async { completion(result) }
@@ -285,7 +330,7 @@ final class DeepSeekBalanceClient {
         request.httpMethod = "GET"
         request.timeoutInterval = 20
         request.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization")
-        request.setValue("codex-quota-bar/1.6.5", forHTTPHeaderField: "User-Agent")
+        request.setValue("codex-quota-bar/1.6.6", forHTTPHeaderField: "User-Agent")
 
         let configuration = URLSessionConfiguration.ephemeral
         configuration.requestCachePolicy = .reloadIgnoringLocalCacheData
@@ -666,7 +711,7 @@ final class CodexRateLimitClient {
         var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 25)
         request.setValue("application/json", forHTTPHeaderField: "Accept")
         request.setValue("Bearer \(credentials.accessToken)", forHTTPHeaderField: "Authorization")
-        request.setValue("codex-quota-bar/1.6.5", forHTTPHeaderField: "User-Agent")
+        request.setValue("codex-quota-bar/1.6.6", forHTTPHeaderField: "User-Agent")
         if let accountID = credentials.accountID, !accountID.isEmpty {
             request.setValue(accountID, forHTTPHeaderField: "ChatGPT-Account-Id")
         }
@@ -803,6 +848,8 @@ final class CodexRateLimitClient {
 }
 
 final class AutoUpdater {
+    var canUpdate: () -> Bool = { true }
+    var isInstalling: Bool { updaterProcess?.isRunning == true }
     private enum DefaultsKey {
         static let lastCheckTime = "last_check_time"
         static let skippedVersion = "skipped_update_version"
@@ -817,13 +864,37 @@ final class AutoUpdater {
     private let versionURL = URL(
         string: "https://raw.githubusercontent.com/sekiyaoshen-blip/codex-quota-bar/main/Info.plist"
     )!
-    private let defaults = UserDefaults.standard
+    private let defaults: UserDefaults
+    private let currentVersion: String
+    private let updateLauncher: ((String) throws -> Void)?
     private var isChecking = false
+    private var stopped = false
+    private var checkTimer: Timer?
+    private var updaterProcess: Process?
     private var currentSession: URLSession?
     private var currentTask: URLSessionDataTask?
 
+    init(defaults: UserDefaults = .standard,
+         currentVersion: String = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0",
+         updateLauncher: ((String) throws -> Void)? = nil) {
+        self.defaults = defaults
+        self.currentVersion = currentVersion
+        self.updateLauncher = updateLauncher
+        // Older versions used this as a permanent failure marker.
+        defaults.removeObject(forKey: DefaultsKey.skippedVersion)
+    }
+
+    func start() {
+        guard checkTimer == nil else { return }
+        stopped = false
+        checkTimer = Timer.scheduledTimer(withTimeInterval: 60, repeats: true) { [weak self] _ in
+            self?.checkIfNeeded()
+        }
+        checkIfNeeded()
+    }
+
     func checkIfNeeded(now: Date = Date()) {
-        guard !isChecking else { return }
+        guard !stopped, !isChecking, canUpdate(), updaterProcess?.isRunning != true else { return }
         if let lastCheck = defaults.object(forKey: DefaultsKey.lastCheckTime) as? Date {
             let elapsed = now.timeIntervalSince(lastCheck)
             if elapsed >= 0, elapsed < checkInterval { return }
@@ -864,6 +935,9 @@ final class AutoUpdater {
     }
 
     func stop() {
+        stopped = true
+        checkTimer?.invalidate()
+        checkTimer = nil
         currentTask?.cancel()
         currentTask = nil
         currentSession?.invalidateAndCancel()
@@ -876,21 +950,18 @@ final class AutoUpdater {
         currentSession?.finishTasksAndInvalidate()
         currentSession = nil
         isChecking = false
+        guard !stopped, canUpdate() else { return }
         defaults.set(date, forKey: DefaultsKey.lastCheckTime)
 
         guard case .success(let latestVersion) = result,
-              let currentVersion = Bundle.main.object(
-                forInfoDictionaryKey: "CFBundleShortVersionString"
-              ) as? String,
-              Self.isNewer(latestVersion, than: currentVersion),
-              defaults.string(forKey: DefaultsKey.skippedVersion) != latestVersion else {
+              Self.isNewer(latestVersion, than: currentVersion) else {
             return
         }
 
-        // Mark before launching. A successful updater clears this value; any failure leaves it skipped.
-        defaults.set(latestVersion, forKey: DefaultsKey.skippedVersion)
+        // lastCheckTime throttles failures too; the same version remains eligible next hour.
         do {
-            try launchUpdater(version: latestVersion)
+            if let updateLauncher { try updateLauncher(latestVersion) }
+            else { try launchUpdater(version: latestVersion) }
         } catch {
             return
         }
@@ -919,6 +990,7 @@ final class AutoUpdater {
         }
         process.environment = environment
         try process.run()
+        updaterProcess = process
     }
 
     private static func versionComponents(_ version: String) -> [Int]? {
@@ -944,7 +1016,7 @@ final class AutoUpdater {
     }
 }
 
-final class AppDelegate: NSObject, NSApplicationDelegate {
+final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private enum WaterReminderDefaults {
         static let enabled = "waterReminder.enabled"
         static let intervalMinutes = "waterReminder.intervalMinutes"
@@ -985,13 +1057,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var waterReminderEnabled = false
     private var waterReminderIntervalMinutes = 60
     private var providerSwitchInProgress = false
+    private var providerRefreshInProgress = false
+    private var providerRefreshGeneration = 0
+    private var providerRefreshTimer: Timer?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.accessory)
         loadWaterReminderPreferences()
         configureStatusItem()
         configureMenu()
+        configureClients()
+        client.start()
+        deepSeekClient.start()
+        autoUpdater.canUpdate = { [weak self] in self?.providerSwitchInProgress == false }
+        autoUpdater.start()
+        startProviderMonitoring()
+        if waterReminderEnabled {
+            resetWaterReminderSchedule()
+        }
+    }
 
+    private func configureClients() {
         client.onSnapshot = { [weak self] snapshot, isPartial in
             guard let self else { return }
             let merged: RateLimitSnapshot
@@ -1005,25 +1091,30 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 merged = snapshot
             }
             self.latestSnapshot = merged
+            self.openAIHasError = false
             self.renderCurrentQuota()
-            if !isPartial { self.autoUpdater.checkIfNeeded() }
         }
         client.onStateChange = { [weak self] state in self?.render(state) }
         deepSeekClient.onSnapshot = { [weak self] snapshot in
             self?.latestDeepSeekSnapshot = snapshot
+            self?.deepSeekHasError = false
             self?.renderCurrentQuota()
         }
         deepSeekClient.onStateChange = { [weak self] state in self?.render(state) }
-        client.start()
-        deepSeekClient.start()
+    }
+
+    private func startProviderMonitoring() {
+        guard providerRefreshTimer == nil else { return }
         refreshCurrentProvider()
-        if waterReminderEnabled {
-            resetWaterReminderSchedule()
+        providerRefreshTimer = Timer(timeInterval: 15, repeats: true) { [weak self] _ in
+            self?.refreshCurrentProvider()
         }
+        if let providerRefreshTimer { RunLoop.main.add(providerRefreshTimer, forMode: .common) }
     }
 
     func applicationWillTerminate(_ notification: Notification) {
         waterReminderTimer?.invalidate()
+        providerRefreshTimer?.invalidate()
         hydrationOverlay.stop()
         autoUpdater.stop()
         client.stop()
@@ -1040,6 +1131,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func configureMenu() {
         let menu = NSMenu()
+        menu.delegate = self
         let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "—"
         let title = NSMenuItem(title: "Codex 额度 · v\(version)", action: nil, keyEquivalent: "")
         title.isEnabled = false
@@ -1196,6 +1288,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             let resets = latestSnapshot?.resetCreditsCount.map(String.init) ?? "—"
             statusItem.button?.title = "\(openAIText)·↻\(resets)"
         }
+        let failed = currentProvider == .official ? openAIHasError
+            : currentProvider == .deepseek ? deepSeekHasError : false
+        if failed {
+            let title = statusItem.button?.title ?? ""
+            if !title.hasPrefix("⚠︎") { statusItem.button?.title = "⚠︎ \(title)" }
+        }
+        let hasCachedData = currentProvider == .official ? latestSnapshot != nil : latestDeepSeekSnapshot != nil
+        statusItem.button?.toolTip = failed
+            ? (hasCachedData ? "读取失败，当前显示上次数据" : "读取失败，正在等待有效数据")
+            : "Codex 模型与剩余额度"
     }
 
     private func render(_ snapshot: RateLimitSnapshot) {
@@ -1207,14 +1309,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         } else {
             resetCreditsItem.title = "可用重置：—"
         }
-        openAIHasError = false
+        if openAIHasError {
+            fiveHourItem.title += "（上次数据）"
+            weekItem.title += "（上次数据）"
+            resetCreditsItem.title += "（上次数据）"
+        }
         updateQuotaVisibility()
         updateStatusTitle()
     }
 
     private func render(_ snapshot: DeepSeekBalanceSnapshot) {
         deepSeekBalanceItem.title = "余额：\(snapshot.displayText)"
-        deepSeekHasError = false
+        if deepSeekHasError { deepSeekBalanceItem.title += "（上次数据）" }
         updateQuotaVisibility()
         updateStatusTitle()
     }
@@ -1229,8 +1335,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             openAIHasError = true
             openAIUpdateItem.title = "OpenAI：\(message)"
         }
-        updateQuotaVisibility()
-        updateStatusTitle()
+        renderCurrentQuota()
     }
 
     private func render(_ state: DeepSeekBalanceClient.State) {
@@ -1243,8 +1348,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             deepSeekHasError = true
             deepSeekUpdateItem.title = "DeepSeek：\(concise(message))"
         }
-        updateQuotaVisibility()
-        updateStatusTitle()
+        renderCurrentQuota()
     }
 
     private func concise(_ message: String, limit: Int = 90) -> String {
@@ -1403,10 +1507,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
+    func menuWillOpen(_ menu: NSMenu) {
+        refreshCurrentProvider()
+        renderCurrentQuota()
+    }
+
     private func refreshCurrentProvider() {
+        guard !providerSwitchInProgress, !providerRefreshInProgress else { return }
+        providerRefreshInProgress = true
+        let generation = providerRefreshGeneration
         providerSwitcher.refresh { [weak self] result in
             guard let self else { return }
-            guard !self.providerSwitchInProgress else { return }
+            self.providerRefreshInProgress = false
+            guard !self.providerSwitchInProgress, generation == self.providerRefreshGeneration else { return }
             switch result {
             case .success(let status):
                 self.currentProvider = status.current
@@ -1415,6 +1528,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 self.providerStatusItem.title = "当前渠道暂不支持，请选择其他渠道"
                 self.providerStatusItem.isHidden = status.current != nil
             case .failure(let error):
+                self.currentProvider = nil
+                self.deepSeekClient.setActive(false)
                 self.providerStatusItem.title = self.concise(error.localizedDescription)
                 self.providerStatusItem.isHidden = false
             }
@@ -1431,7 +1546,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         providerSectionSeparatorItem.isHidden = !showProviderSwitcher
         providerItems.forEach { provider, item in
             item.state = provider == currentProvider ? .on : .off
-            item.isEnabled = !isSwitching && !providerSwitchInProgress
+            item.isEnabled = !isSwitching && !providerSwitchInProgress && !autoUpdater.isInstalling
             item.isHidden = !availableProviders.contains(provider)
         }
     }
@@ -1439,7 +1554,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     @objc private func selectProvider(_ sender: NSMenuItem) {
         guard CodexProvider.allCases.indices.contains(sender.tag) else { return }
         guard !providerSwitchInProgress else { return }
+        guard !autoUpdater.isInstalling else {
+            providerStatusItem.title = "正在安装更新，请稍后切换渠道"
+            providerStatusItem.isHidden = false
+            return
+        }
         providerSwitchInProgress = true
+        providerRefreshGeneration += 1
         let provider = CodexProvider.allCases[sender.tag]
         providerStatusItem.title = "正在退出 Codex 并切换近 7 日会话…"
         providerStatusItem.isHidden = false
