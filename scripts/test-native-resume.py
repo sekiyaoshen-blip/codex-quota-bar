@@ -41,18 +41,18 @@ with tempfile.TemporaryDirectory(prefix='quota-resume-probe-') as directory:
         spec = importlib.util.spec_from_file_location('migration', pathlib.Path(__file__).with_name('switch-recent.py'))
         migration = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(migration)
-        assert migration.migrate(home,'aliyun',False)['changed'] == 1
+        assert migration.migrate(home,'apiopencc',False)['changed'] == 1
         result = call('thread/resume', {'threadId':thread_id,
-            'config':{'model_provider':'aliyun','model':'deepseek-v4-pro-0813','model_providers.aliyun':{'name':'fixture','base_url':'http://127.0.0.1:1/v1','wire_api':'responses'}},'excludeTurns':True})
-        assert result.get('modelProvider') == 'aliyun', result.get('modelProvider')
-        assert result.get('model') == 'deepseek-v4-pro-0813', result.get('model')
+            'config':{'model_provider':'apiopencc','model':'gpt-5.6-sol','model_providers.apiopencc':{'name':'fixture','base_url':'http://127.0.0.1:1/v1','wire_api':'responses'}},'excludeTurns':True})
+        assert result.get('modelProvider') == 'apiopencc', result.get('modelProvider')
+        assert result.get('model') == 'gpt-5.6-sol', result.get('model')
         call('thread/unsubscribe', {'threadId':thread_id})
         import sqlite3
         db = sqlite3.connect(home/'state_5.sqlite')
-        assert db.execute('select model_provider,model from threads where id=?',(thread_id,)).fetchone() == ('aliyun','deepseek-v4-pro-0813')
+        assert db.execute('select model_provider,model from threads where id=?',(thread_id,)).fetchone() == ('apiopencc','gpt-5.6-sol')
         db.close()
         with path.open() as source:
-            assert json.loads(source.readline())['payload']['model_provider'] == 'aliyun'
+            assert json.loads(source.readline())['payload']['model_provider'] == 'apiopencc'
             assert json.loads(source.readline())['payload']['model'] == 'gpt-5.6-sol'
         print('PASS: native resume uses migrated provider/model; original turn context preserved')
     finally:

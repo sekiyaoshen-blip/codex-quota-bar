@@ -19,7 +19,6 @@ struct RateLimitSnapshot {
 enum CodexProvider: String, CaseIterable {
     case official
     case deepseek
-    case aliyun
     case apiopencc
     case felixxxxx
 
@@ -27,7 +26,6 @@ enum CodexProvider: String, CaseIterable {
         switch self {
         case .official: return "OpenAI 官方"
         case .deepseek: return "DeepSeek 官方"
-        case .aliyun: return "阿里百炼 Token Plan"
         case .apiopencc: return "apiopencc"
         case .felixxxxx: return "Felixxxxx"
         }
@@ -37,7 +35,6 @@ enum CodexProvider: String, CaseIterable {
         switch self {
         case .official: return "OpenAI"
         case .deepseek: return "DeepSeek"
-        case .aliyun: return "百炼 Token Plan"
         case .apiopencc: return "apiopencc"
         case .felixxxxx: return "Felixxxxx"
         }
@@ -47,7 +44,6 @@ enum CodexProvider: String, CaseIterable {
         switch self {
         case .official: return "打开 Codex 用量页面"
         case .deepseek: return "打开 DeepSeek 用量页面"
-        case .aliyun: return "打开百炼 Token Plan 用量页面"
         case .apiopencc: return "打开 apiopencc 控制台"
         case .felixxxxx: return "打开 Felixxxxx 网关"
         }
@@ -57,18 +53,10 @@ enum CodexProvider: String, CaseIterable {
         switch self {
         case .official: return URL(string: "https://chatgpt.com/codex/settings/usage")
         case .deepseek: return URL(string: "https://platform.deepseek.com/usage")
-        case .aliyun: return URL(string: "https://bailian.console.aliyun.com/cn-beijing?tab=plan#/efm/subscription/overview")
         case .apiopencc: return URL(string: "https://apiopencc.com/console")
         case .felixxxxx: return URL(string: "https://codex.felixxxxx.uk/")
         }
     }
-}
-
-struct BailianPlanSnapshot {
-    let usedPercent: Double
-    let resetsAt: Date?
-
-    var remainingPercent: Double { max(0, 100 - usedPercent) }
 }
 
 struct DeepSeekBalanceSnapshot {
@@ -85,7 +73,7 @@ struct DeepSeekBalanceSnapshot {
 }
 
 struct CodexProviderStatus {
-    let current: CodexProvider
+    let current: CodexProvider?
     let available: Set<CodexProvider>
 }
 
@@ -132,24 +120,24 @@ final class CodexProviderSwitcher {
         run(command: "status") { result in
             completion(result.flatMap { output in
                 var current: CodexProvider?
+                var foundProvider = false
                 for rawLine in output.split(separator: "\n") {
                     let line = String(rawLine)
                     guard line.contains("模型 provider"), let colon = line.firstIndex(of: ":") else { continue }
                     let value = line[line.index(after: colon)...]
                         .trimmingCharacters(in: .whitespacesAndNewlines)
                     current = CodexProvider(rawValue: value)
-                    if current != nil { break }
+                    foundProvider = !value.isEmpty
+                    break
                 }
-                guard let current else { return .failure(SwitchError.invalidStatus) }
+                guard foundProvider else { return .failure(SwitchError.invalidStatus) }
 
-                var available: Set<CodexProvider> = [.official, current]
+                var available: Set<CodexProvider> = [.official]
+                if let current { available.insert(current) }
                 if output.contains("DeepSeek vault: 已保存密钥")
                     || output.contains("有 OPENAI_API_KEY")
                     || !(ProcessInfo.processInfo.environment["DEEPSEEK_API_KEY"] ?? "").isEmpty {
                     available.insert(.deepseek)
-                }
-                if self.hasCredential(named: "deepseek-aliyun-key") {
-                    available.insert(.aliyun)
                 }
                 if output.contains("apiopencc access: 已配置") {
                     available.insert(.apiopencc)
@@ -228,223 +216,6 @@ final class CodexProviderSwitcher {
             .appendingPathComponent(".codex", isDirectory: true)
     }
 
-    private func hasCredential(named name: String) -> Bool {
-        let url = codexHomeURL().appendingPathComponent("codex-switch/\(name)")
-        guard let attributes = try? FileManager.default.attributesOfItem(atPath: url.path),
-              let size = attributes[.size] as? NSNumber else { return false }
-        return size.int64Value > 0
-    }
-}
-
-final class BailianPlanUsageClient {
-    enum State {
-        case starting
-        case ready
-        case error(String)
-    }
-
-    var onSnapshot: ((BailianPlanSnapshot) -> Void)?
-    var onStateChange: ((State) -> Void)?
-
-    private let queue = DispatchQueue(label: "com.seki.codexquotabar.bailian-usage")
-    private var refreshTimer: DispatchSourceTimer?
-    private var requestInFlight = false
-    private var stopped = false
-
-    func start() {
-        queue.async { [weak self] in
-            guard let self, self.refreshTimer == nil else { return }
-            self.stopped = false
-            self.publishState(.starting)
-            let timer = DispatchSource.makeTimerSource(queue: self.queue)
-            timer.schedule(deadline: .now() + 5 * 60, repeating: 5 * 60, leeway: .seconds(5))
-            timer.setEventHandler { [weak self] in self?.requestUsage() }
-            timer.resume()
-            self.refreshTimer = timer
-            self.requestUsage()
-        }
-    }
-
-    func refresh() {
-        queue.async { [weak self] in self?.requestUsage() }
-    }
-
-    /// Runs the console login so a fresh token is stored where the usage query
-    /// reads it, then refreshes the quota.
-    func reauthenticate(completion: @escaping (Result<Void, Error>) -> Void) {
-        queue.async { [weak self] in
-            guard let self else { return }
-            guard let executable = LocalExecutable.find("bl") else {
-                DispatchQueue.main.async {
-                    completion(.failure(Self.error("未找到百炼 CLI（bl）")))
-                }
-                return
-            }
-            let process = Process()
-            let errors = Pipe()
-            process.executableURL = executable
-            process.arguments = ["auth", "login", "--console", "--config", "default"]
-            var environment = ProcessInfo.processInfo.environment
-            environment["NO_COLOR"] = "1"
-            process.environment = environment
-            process.standardOutput = Pipe()
-            process.standardError = errors
-            do {
-                try process.run()
-                // The browser flow is interactive; stop waiting instead of
-                // blocking the quota refresh forever.
-                let deadline = Date().addingTimeInterval(300)
-                while process.isRunning, Date() < deadline {
-                    Thread.sleep(forTimeInterval: 0.5)
-                }
-                if process.isRunning {
-                    process.terminate()
-                    process.waitUntilExit()
-                    DispatchQueue.main.async {
-                        completion(.failure(Self.error("登录等待超时，请重试")))
-                    }
-                    return
-                }
-                let stderr = String(
-                    data: errors.fileHandleForReading.readDataToEndOfFile(),
-                    encoding: .utf8
-                ) ?? ""
-                DispatchQueue.main.async {
-                    guard process.terminationStatus == 0 else {
-                        let message = Self.readableErrorMessage(from: stderr)
-                        completion(.failure(Self.error(message.isEmpty
-                            ? "百炼登录未完成（退出码 \(process.terminationStatus)）"
-                            : message)))
-                        return
-                    }
-                    completion(.success(()))
-                }
-                if process.terminationStatus == 0 { self.requestUsage() }
-            } catch {
-                DispatchQueue.main.async { completion(.failure(error)) }
-            }
-        }
-    }
-
-    private static func error(_ message: String) -> Error {
-        NSError(domain: "codex-quota-bar.bailian", code: 1,
-                userInfo: [NSLocalizedDescriptionKey: message])
-    }
-
-    func stop() {
-        queue.sync {
-            stopped = true
-            refreshTimer?.cancel()
-            refreshTimer = nil
-        }
-    }
-
-    private func requestUsage() {
-        guard !stopped, !requestInFlight else { return }
-        requestInFlight = true
-        guard let executable = LocalExecutable.find("bl") else {
-            requestInFlight = false
-            publishState(.error("未找到百炼 CLI（bl）"))
-            return
-        }
-
-        var attempt = Self.runUsage(executable: executable, extraArguments: [])
-        // The console login token lives in the `default` profile, while the
-        // token-plan profile only carries the API key; fall back to it.
-        if attempt.status != 0, Self.needsProfileFallback(stderr: attempt.stderr) {
-            let fallback = Self.runUsage(executable: executable, extraArguments: ["--config", "default"])
-            if fallback.status == 0 { attempt = fallback }
-        }
-        requestInFlight = false
-        guard attempt.status == 0 else {
-            let message = Self.readableErrorMessage(from: attempt.stderr)
-            publishState(.error(message.isEmpty ? "百炼额度读取失败" : message))
-            return
-        }
-        guard let object = try? JSONSerialization.jsonObject(with: attempt.stdout) as? [String: Any],
-              let fraction = (object["per1WeekPercentage"] as? NSNumber)?.doubleValue else {
-            publishState(.error("百炼额度数据格式已变化"))
-            return
-        }
-        let resetMilliseconds = (object["per1WeekResetTime"] as? NSNumber)?.doubleValue
-        let snapshot = BailianPlanSnapshot(
-            usedPercent: min(100, max(0, fraction * 100)),
-            resetsAt: resetMilliseconds.map { Date(timeIntervalSince1970: $0 / 1_000) }
-        )
-        publishSnapshot(snapshot)
-        publishState(.ready)
-    }
-
-    static func runUsage(
-        executable: URL,
-        extraArguments: [String]
-    ) -> (status: Int32, stdout: Data, stderr: String) {
-        let process = Process()
-        let output = Pipe()
-        let errors = Pipe()
-        process.executableURL = executable
-        process.arguments = ["usage", "token-plan"] + extraArguments + ["--output", "json"]
-        var environment = ProcessInfo.processInfo.environment
-        environment["NO_COLOR"] = "1"
-        process.environment = environment
-        process.standardOutput = output
-        process.standardError = errors
-        do {
-            try process.run()
-            process.waitUntilExit()
-            let stdout = output.fileHandleForReading.readDataToEndOfFile()
-            let stderr = String(
-                data: errors.fileHandleForReading.readDataToEndOfFile(),
-                encoding: .utf8
-            ) ?? ""
-            return (process.terminationStatus, stdout, stderr)
-        } catch {
-            return (1, Data(), error.localizedDescription)
-        }
-    }
-
-    static func needsProfileFallback(stderr: String) -> Bool {
-        stderr.contains("\"code\": 3")
-            || stderr.contains("\"code\":3")
-            || stderr.localizedCaseInsensitiveContains("No console access token")
-    }
-
-    static func readableErrorMessage(from stderr: String) -> String {
-        if let openingBrace = stderr.firstIndex(of: "{"),
-           let closingBrace = stderr.lastIndex(of: "}"),
-           openingBrace <= closingBrace {
-            let jsonText = String(stderr[openingBrace...closingBrace])
-            if let data = jsonText.data(using: .utf8),
-               let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-               let error = object["error"] as? [String: Any] {
-                let code = (error["code"] as? NSNumber)?.intValue
-                let message = (error["message"] as? String)?
-                    .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-                if code == 3 || message.localizedCaseInsensitiveContains("not logged in")
-                    || message.localizedCaseInsensitiveContains("expired") {
-                    return "登录已过期，请重新登录"
-                }
-                if !message.isEmpty { return message }
-            }
-        }
-
-        return stderr
-            .split(whereSeparator: \.isNewline)
-            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-            .filter {
-                !$0.isEmpty && $0 != "{" && $0 != "}"
-                    && !$0.hasPrefix("(node:") && !$0.hasPrefix("(Use `node")
-            }
-            .last ?? ""
-    }
-
-    private func publishSnapshot(_ snapshot: BailianPlanSnapshot) {
-        DispatchQueue.main.async { [weak self] in self?.onSnapshot?(snapshot) }
-    }
-
-    private func publishState(_ state: State) {
-        DispatchQueue.main.async { [weak self] in self?.onStateChange?(state) }
-    }
 }
 
 final class DeepSeekBalanceClient {
@@ -514,7 +285,7 @@ final class DeepSeekBalanceClient {
         request.httpMethod = "GET"
         request.timeoutInterval = 20
         request.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization")
-        request.setValue("codex-quota-bar/1.6.4", forHTTPHeaderField: "User-Agent")
+        request.setValue("codex-quota-bar/1.6.5", forHTTPHeaderField: "User-Agent")
 
         let configuration = URLSessionConfiguration.ephemeral
         configuration.requestCachePolicy = .reloadIgnoringLocalCacheData
@@ -895,7 +666,7 @@ final class CodexRateLimitClient {
         var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 25)
         request.setValue("application/json", forHTTPHeaderField: "Accept")
         request.setValue("Bearer \(credentials.accessToken)", forHTTPHeaderField: "Authorization")
-        request.setValue("codex-quota-bar/1.6.4", forHTTPHeaderField: "User-Agent")
+        request.setValue("codex-quota-bar/1.6.5", forHTTPHeaderField: "User-Agent")
         if let accountID = credentials.accountID, !accountID.isEmpty {
             request.setValue(accountID, forHTTPHeaderField: "ChatGPT-Account-Id")
         }
@@ -1180,7 +951,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private let client = CodexRateLimitClient()
-    private let bailianClient = BailianPlanUsageClient()
     private let deepSeekClient = DeepSeekBalanceClient()
     private let providerSwitcher = CodexProviderSwitcher()
     private let autoUpdater = AutoUpdater()
@@ -1192,15 +962,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private let fiveHourItem = NSMenuItem(title: "5 小时：等待数据", action: nil, keyEquivalent: "")
     private let weekItem = NSMenuItem(title: "一周：等待数据", action: nil, keyEquivalent: "")
     private let resetCreditsItem = NSMenuItem(title: "可用重置：等待数据", action: nil, keyEquivalent: "")
-    private let bailianQuotaTitleItem = NSMenuItem(title: "百炼 Token Plan", action: nil, keyEquivalent: "")
-    private let bailianWeekItem = NSMenuItem(title: "一周：等待数据", action: nil, keyEquivalent: "")
     private let deepSeekSectionSeparatorItem = NSMenuItem.separator()
     private let deepSeekQuotaTitleItem = NSMenuItem(title: "DeepSeek 官方", action: nil, keyEquivalent: "")
     private let deepSeekBalanceItem = NSMenuItem(title: "余额：等待数据", action: nil, keyEquivalent: "")
     private let openAIUpdateItem = NSMenuItem(title: "OpenAI：读取中…", action: nil, keyEquivalent: "")
-    private let bailianSectionSeparatorItem = NSMenuItem.separator()
-    private let bailianUpdateItem = NSMenuItem(title: "百炼：读取中…", action: nil, keyEquivalent: "")
-    private let bailianReloginItem = NSMenuItem(title: "百炼：重新登录…", action: nil, keyEquivalent: "")
     private let deepSeekUpdateItem = NSMenuItem(title: "DeepSeek：读取中…", action: nil, keyEquivalent: "")
     private let usageItem = NSMenuItem(title: "打开 Codex 用量页面", action: nil, keyEquivalent: "")
     private let waterReminderRootItem = NSMenuItem(title: "喝水提醒：已关闭", action: nil, keyEquivalent: "")
@@ -1208,14 +973,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private let nextWaterReminderItem = NSMenuItem(title: "下次提醒：—", action: nil, keyEquivalent: "")
     private let hydrationOverlay = HydrationOverlayController()
     private var latestSnapshot: RateLimitSnapshot?
-    private var latestBailianSnapshot: BailianPlanSnapshot?
     private var latestDeepSeekSnapshot: DeepSeekBalanceSnapshot?
     private var currentProvider: CodexProvider?
     private var availableProviders: Set<CodexProvider> = [.official]
     private var providerItems: [CodexProvider: NSMenuItem] = [:]
     private var openAIHasError = false
-    private var bailianHasError = false
-    private var bailianNeedsLogin = false
     private var deepSeekHasError = false
     private var waterReminderIntervalItems: [NSMenuItem] = []
     private var waterReminderTimer: Timer?
@@ -1247,18 +1009,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             if !isPartial { self.autoUpdater.checkIfNeeded() }
         }
         client.onStateChange = { [weak self] state in self?.render(state) }
-        bailianClient.onSnapshot = { [weak self] snapshot in
-            self?.latestBailianSnapshot = snapshot
-            self?.renderCurrentQuota()
-        }
-        bailianClient.onStateChange = { [weak self] state in self?.render(state) }
         deepSeekClient.onSnapshot = { [weak self] snapshot in
             self?.latestDeepSeekSnapshot = snapshot
             self?.renderCurrentQuota()
         }
         deepSeekClient.onStateChange = { [weak self] state in self?.render(state) }
         client.start()
-        bailianClient.start()
         deepSeekClient.start()
         refreshCurrentProvider()
         if waterReminderEnabled {
@@ -1271,7 +1027,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         hydrationOverlay.stop()
         autoUpdater.stop()
         client.stop()
-        bailianClient.stop()
         deepSeekClient.stop()
     }
 
@@ -1296,21 +1051,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         menu.addItem(providerSectionSeparatorItem)
 
         [openAIQuotaTitleItem, fiveHourItem, weekItem, resetCreditsItem,
-         bailianQuotaTitleItem, bailianWeekItem,
          deepSeekQuotaTitleItem, deepSeekBalanceItem,
-         openAIUpdateItem, bailianUpdateItem, deepSeekUpdateItem].forEach { $0.isEnabled = false }
+         openAIUpdateItem, deepSeekUpdateItem].forEach { $0.isEnabled = false }
         menu.addItem(openAIQuotaTitleItem)
         menu.addItem(fiveHourItem)
         menu.addItem(weekItem)
         menu.addItem(resetCreditsItem)
         menu.addItem(openAIUpdateItem)
-        menu.addItem(bailianSectionSeparatorItem)
-        menu.addItem(bailianQuotaTitleItem)
-        menu.addItem(bailianWeekItem)
-        menu.addItem(bailianUpdateItem)
-        bailianReloginItem.target = self
-        bailianReloginItem.action = #selector(reloginBailian)
-        menu.addItem(bailianReloginItem)
         menu.addItem(deepSeekSectionSeparatorItem)
         menu.addItem(deepSeekQuotaTitleItem)
         menu.addItem(deepSeekBalanceItem)
@@ -1395,22 +1142,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func renderCurrentQuota() {
         updateQuotaVisibility()
         if let latestSnapshot { render(latestSnapshot) }
-        if let latestBailianSnapshot { render(latestBailianSnapshot) }
         if let latestDeepSeekSnapshot { render(latestDeepSeekSnapshot) }
         updateStatusTitle()
     }
 
     private func updateQuotaVisibility() {
-        let showBailian = availableProviders.contains(.aliyun) || latestBailianSnapshot != nil
         let showDeepSeek = currentProvider == .deepseek || latestDeepSeekSnapshot != nil
         fiveHourItem.isHidden = latestSnapshot?.fiveHour == nil
         weekItem.isHidden = latestSnapshot?.weekly == nil
         openAIUpdateItem.isHidden = latestSnapshot != nil && !openAIHasError
-        bailianSectionSeparatorItem.isHidden = !showBailian
-        bailianQuotaTitleItem.isHidden = !showBailian
-        bailianWeekItem.isHidden = !showBailian
-        bailianUpdateItem.isHidden = !showBailian || (latestBailianSnapshot != nil && !bailianHasError)
-        bailianReloginItem.isHidden = !showBailian || !bailianNeedsLogin
         deepSeekSectionSeparatorItem.isHidden = !showDeepSeek
         deepSeekQuotaTitleItem.isHidden = !showDeepSeek
         deepSeekBalanceItem.isHidden = !showDeepSeek
@@ -1431,12 +1171,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func updateStatusTitle() {
         switch currentProvider {
-        case .aliyun:
-            if let snapshot = latestBailianSnapshot {
-                statusItem.button?.title = "\(percentText(snapshot.remainingPercent))%"
-            } else {
-                statusItem.button?.title = bailianHasError ? "⚠︎" : "…"
-            }
         case .deepseek:
             if let snapshot = latestDeepSeekSnapshot {
                 statusItem.button?.title = snapshot.displayText
@@ -1447,7 +1181,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             statusItem.button?.title = "apiopencc"
         case .felixxxxx:
             statusItem.button?.title = "Felixxxxx"
-        case .official, nil:
+        case nil:
+            statusItem.button?.title = "—"
+        case .official:
             let openAIText: String
             if let snapshot = latestSnapshot {
                 let percentages = [snapshot.fiveHour, snapshot.weekly]
@@ -1476,15 +1212,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         updateStatusTitle()
     }
 
-    private func render(_ snapshot: BailianPlanSnapshot) {
-        let remaining = percentText(snapshot.remainingPercent)
-        bailianWeekItem.title = "一周：\(remaining)% · 重置 \(remainingText(until: snapshot.resetsAt))"
-        bailianHasError = false
-        bailianNeedsLogin = false
-        updateQuotaVisibility()
-        updateStatusTitle()
-    }
-
     private func render(_ snapshot: DeepSeekBalanceSnapshot) {
         deepSeekBalanceItem.title = "余额：\(snapshot.displayText)"
         deepSeekHasError = false
@@ -1506,50 +1233,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         updateStatusTitle()
     }
 
-    private func render(_ state: BailianPlanUsageClient.State) {
-        switch state {
-        case .starting:
-            bailianUpdateItem.title = "百炼：读取中…"
-        case .ready:
-            break
-        case .error(let message):
-            bailianHasError = true
-            bailianNeedsLogin = Self.isLoginExpired(message)
-            bailianUpdateItem.title = bailianNeedsLogin
-                ? "百炼：登录已过期"
-                : "百炼：\(concise(message))"
-        }
-        updateQuotaVisibility()
-        updateStatusTitle()
-    }
-
-    static func isLoginExpired(_ message: String) -> Bool {
-        message.contains("登录已过期")
-            || message.localizedCaseInsensitiveContains("not logged in")
-            || message.localizedCaseInsensitiveContains("No console access token")
-    }
-
-    @objc private func reloginBailian() {
-        bailianReloginItem.isEnabled = false
-        bailianUpdateItem.title = "百炼：等待浏览器登录…"
-        bailianUpdateItem.isHidden = false
-        bailianClient.reauthenticate { [weak self] result in
-            guard let self else { return }
-            self.bailianReloginItem.isEnabled = true
-            switch result {
-            case .success:
-                self.bailianNeedsLogin = false
-                self.bailianHasError = false
-                self.bailianUpdateItem.title = "百炼：已登录，正在刷新…"
-                self.bailianClient.refresh()
-            case .failure(let error):
-                self.bailianNeedsLogin = true
-                self.bailianUpdateItem.title = "百炼：\(self.concise(error.localizedDescription))"
-            }
-            self.updateQuotaVisibility()
-        }
-    }
-
     private func render(_ state: DeepSeekBalanceClient.State) {
         switch state {
         case .starting:
@@ -1562,11 +1245,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         updateQuotaVisibility()
         updateStatusTitle()
-    }
-
-    private func percentText(_ value: Double) -> String {
-        if value >= 99.95 || value.rounded() == value { return String(format: "%.0f", value) }
-        return String(format: "%.1f", value)
     }
 
     private func concise(_ message: String, limit: Int = 90) -> String {
@@ -1734,7 +1412,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 self.currentProvider = status.current
                 self.availableProviders = status.available
                 self.deepSeekClient.setActive(status.current == .deepseek)
-                self.providerStatusItem.isHidden = true
+                self.providerStatusItem.title = "当前渠道暂不支持，请选择其他渠道"
+                self.providerStatusItem.isHidden = status.current != nil
             case .failure(let error):
                 self.providerStatusItem.title = self.concise(error.localizedDescription)
                 self.providerStatusItem.isHidden = false
@@ -1747,7 +1426,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func updateProviderMenu(isSwitching: Bool = false) {
         let title = currentProvider?.menuName ?? "无法识别"
         providerRootItem.title = "当前模型：\(title)"
-        let showProviderSwitcher = availableProviders.count > 1
+        let showProviderSwitcher = currentProvider == nil || availableProviders.count > 1
         providerRootItem.isHidden = !showProviderSwitcher
         providerSectionSeparatorItem.isHidden = !showProviderSwitcher
         providerItems.forEach { provider, item in
@@ -1791,7 +1470,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     self.providerStatusItem.isHidden = false
                     self.updateProviderMenu()
                     self.renderCurrentQuota()
-                    if provider == .aliyun { self.bailianClient.refresh() }
                 case .failure(let error):
                     self.providerStatusItem.title = "切换失败：\(self.concise(error.localizedDescription, limit: 70))"
                     self.providerStatusItem.isHidden = false
@@ -1844,31 +1522,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
 enum CodexQuotaBarMain {
     static func runSelfTest() {
-        let authError = """
-        (node:123) [UNDICI-EHPA] Warning: experimental
-        {
-          "error": {
-            "code": 3,
-            "message": "Console session is not logged in or has expired."
-          }
-        }
-        """
-        guard BailianPlanUsageClient.readableErrorMessage(from: authError) == "登录已过期，请重新登录",
-              BailianPlanUsageClient.readableErrorMessage(
-                from: #"{"error":{"code":9,"message":"Service unavailable"}}"#
-              ) == "Service unavailable",
-              BailianPlanUsageClient.needsProfileFallback(stderr: authError),
-              !BailianPlanUsageClient.needsProfileFallback(
-                stderr: #"{"error":{"code":9,"message":"Service unavailable"}}"#
-              ),
-              AppDelegate.isLoginExpired("登录已过期，请重新登录"),
-              AppDelegate.isLoginExpired("Console session is not logged in or has expired."),
-              AppDelegate.isLoginExpired("No console access token found."),
-              !AppDelegate.isLoginExpired("百炼额度数据格式已变化") else {
-            fputs("SELF_TEST_BAILIAN_ERROR_PARSING_FAILED\n", stderr)
-            exit(1)
-        }
-
         let balanceFixture = Data(#"""
         {"is_available":true,"balance_infos":[{"currency":"USD","total_balance":"1.50","granted_balance":"0.00","topped_up_balance":"1.50"},{"currency":"CNY","total_balance":"88.57","granted_balance":"0.00","topped_up_balance":"88.57"}]}
         """#.utf8)
@@ -1912,10 +1565,6 @@ enum CodexQuotaBarMain {
             runSelfTest()
             return
         }
-        if CommandLine.arguments.contains("--bailian-usage-test") {
-            runBailianUsageTest()
-            return
-        }
         if CommandLine.arguments.contains("--deepseek-balance-test") {
             runDeepSeekBalanceTest()
             return
@@ -1955,33 +1604,6 @@ enum CodexQuotaBarMain {
         exit(finished ? 0 : 1)
     }
 
-    /// Real end-to-end check of the Bailian Token Plan usage path (uses the `bl` CLI).
-    static func runBailianUsageTest() {
-        let client = BailianPlanUsageClient()
-        var finished = false
-        client.onSnapshot = { snapshot in
-            print("BAILIAN_USAGE_OK remaining=\(String(format: "%.2f", snapshot.remainingPercent))%")
-            finished = true
-            CFRunLoopStop(CFRunLoopGetMain())
-        }
-        client.onStateChange = { state in
-            if case .error(let message) = state {
-                fputs("BAILIAN_USAGE_ERROR \(message)\n", stderr)
-                finished = false
-                CFRunLoopStop(CFRunLoopGetMain())
-            }
-        }
-        client.start()
-        DispatchQueue.main.asyncAfter(deadline: .now() + 45) {
-            if !finished {
-                fputs("BAILIAN_USAGE_TIMEOUT\n", stderr)
-                CFRunLoopStop(CFRunLoopGetMain())
-            }
-        }
-        CFRunLoopRun()
-        client.stop()
-        exit(finished ? 0 : 1)
-    }
 }
 
 CodexQuotaBarMain.main()

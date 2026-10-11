@@ -74,17 +74,14 @@ class MigrationTests(unittest.TestCase):
         self.assertEqual(self.db.execute('SELECT DISTINCT model_provider FROM threads').fetchall(),[('openai',)])
 
     def test_cross_family_model(self):
-        self.assertEqual(migration.model_for('aliyun','gpt-6-astra'),'deepseek-v4.1-flash')
         self.assertEqual(migration.model_for('official','deepseek-v4-pro'),'gpt-6-astra')
-        self.assertEqual(migration.model_for('aliyun','deepseek-v4-pro-0813'),'deepseek-v4-pro-0813')
-        self.assertEqual(migration.model_for('aliyun','deepseek-v4.1-flash'),'deepseek-v4.1-flash')
         self.assertEqual(migration.model_for('deepseek','gpt-6-astra'),'deepseek-flash')
         self.assertEqual(migration.model_for('deepseek','deepseek-flash'),'deepseek-flash')
         self.assertEqual(migration.model_for('deepseek','deepseek-v4-pro'),'deepseek-flash')
         self.assertEqual(migration.model_for('deepseek','deepseek-v4-flash'),'deepseek-flash')
         self.add('cross')
-        migration.migrate(self.home,'aliyun',False,self.now)
-        self.assertEqual(self.db.execute('SELECT model,reasoning_effort FROM threads').fetchone(),('deepseek-v4.1-flash','high'))
+        migration.migrate(self.home,'deepseek',False,self.now)
+        self.assertEqual(self.db.execute('SELECT model,reasoning_effort FROM threads').fetchone(),('deepseek-flash','high'))
 
     def test_deepseek_target_lands_on_flash(self):
         pro = self.add('pro', model='deepseek-v4-pro')
