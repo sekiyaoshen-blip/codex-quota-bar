@@ -30,8 +30,6 @@ cp "$ROOT_DIR/Info.plist" "$APP_DIR/Contents/Info.plist"
 /usr/bin/install -m 0755 "$ROOT_DIR/scripts/update.sh" "$APP_DIR/Contents/Resources/update.sh"
 /usr/bin/install -m 0644 "$ROOT_DIR/scripts/switch-recent.py" "$APP_DIR/Contents/Resources/switch-recent.py"
 
-/usr/bin/install -m 0755 "$ROOT_DIR/scripts/gemini.command" "$APP_DIR/Contents/Resources/gemini.command"
-
 codesign --force --deep --sign - "$APP_DIR"
 plutil -lint "$APP_DIR/Contents/Info.plist"
 codesign --verify --deep --strict "$APP_DIR"

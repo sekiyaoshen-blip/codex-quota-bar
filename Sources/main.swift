@@ -1146,8 +1146,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.addItem(deepSeekUpdateItem)
         if agy != nil {
             menu.addItem(.separator())
-            let geminiItem = menu.addItem(withTitle: "打开 agy + Gemini 4 Neon", action: #selector(openGemini), keyEquivalent: "")
-            geminiItem.target = self
+            menu.addItem(withTitle: "Gemini", action: nil, keyEquivalent: "")
             menu.addItem(geminiFiveHourItem)
             menu.addItem(geminiWeekItem)
         }
@@ -1498,16 +1497,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         hydrationOverlay.show(duration: 30) { [weak self] in
             self?.updateWaterReminderMenu()
         }
-    }
-
-    @objc private func openGemini() {
-        guard let script = Bundle.main.url(forResource: "gemini", withExtension: "command"),
-              let terminal = NSWorkspace.shared.urlForApplication(withBundleIdentifier: "com.apple.Terminal") else {
-            NSSound.beep()
-            return
-        }
-        NSWorkspace.shared.open([script], withApplicationAt: terminal,
-                                configuration: NSWorkspace.OpenConfiguration())
     }
 
     private func refreshGeminiQuota() {
