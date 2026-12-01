@@ -19,15 +19,11 @@ struct RateLimitSnapshot {
 enum CodexProvider: String, CaseIterable {
     case official
     case deepseek
-    case apiopencc
-    case felixxxxx
 
     var displayName: String {
         switch self {
         case .official: return "OpenAI 官方"
         case .deepseek: return "DeepSeek 官方"
-        case .apiopencc: return "apiopencc"
-        case .felixxxxx: return "Felixxxxx"
         }
     }
 
@@ -35,8 +31,6 @@ enum CodexProvider: String, CaseIterable {
         switch self {
         case .official: return "OpenAI"
         case .deepseek: return "DeepSeek"
-        case .apiopencc: return "apiopencc"
-        case .felixxxxx: return "Felixxxxx"
         }
     }
 
@@ -44,8 +38,6 @@ enum CodexProvider: String, CaseIterable {
         switch self {
         case .official: return "打开 Codex 用量页面"
         case .deepseek: return "打开 DeepSeek 用量页面"
-        case .apiopencc: return "打开 apiopencc 控制台"
-        case .felixxxxx: return "打开 Felixxxxx 网关"
         }
     }
 
@@ -53,8 +45,6 @@ enum CodexProvider: String, CaseIterable {
         switch self {
         case .official: return URL(string: "https://chatgpt.com/codex/settings/usage")
         case .deepseek: return URL(string: "https://platform.deepseek.com/usage")
-        case .apiopencc: return URL(string: "https://apiopencc.com/console")
-        case .felixxxxx: return URL(string: "https://codex.felixxxxx.uk/")
         }
     }
 }
@@ -195,12 +185,6 @@ final class CodexProviderSwitcher {
                     || output.contains("有 OPENAI_API_KEY")
                     || !(ProcessInfo.processInfo.environment["DEEPSEEK_API_KEY"] ?? "").isEmpty {
                     available.insert(.deepseek)
-                }
-                if output.contains("apiopencc access: 已配置") {
-                    available.insert(.apiopencc)
-                }
-                if output.contains("Felixxxxx access: 已配置") {
-                    available.insert(.felixxxxx)
                 }
                 return .success(CodexProviderStatus(current: current, available: available))
             })
@@ -1039,6 +1023,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let deepSeekBalanceItem = NSMenuItem(title: "余额：等待数据", action: nil, keyEquivalent: "")
     private let openAIUpdateItem = NSMenuItem(title: "OpenAI：读取中…", action: nil, keyEquivalent: "")
     private let deepSeekUpdateItem = NSMenuItem(title: "DeepSeek：读取中…", action: nil, keyEquivalent: "")
+    private let agy = LocalExecutable.find("agy")
+    private let geminiFiveHourItem = NSMenuItem(title: "5 小时：读取中…", action: nil, keyEquivalent: "")
+    private let geminiWeekItem = NSMenuItem(title: "一周：读取中…", action: nil, keyEquivalent: "")
+    private var geminiRefreshStarted = Date.distantPast
+    private var geminiRefreshing = false
     private let usageItem = NSMenuItem(title: "打开 Codex 用量页面", action: nil, keyEquivalent: "")
     private let waterReminderRootItem = NSMenuItem(title: "喝水提醒：已关闭", action: nil, keyEquivalent: "")
     private let waterReminderToggleItem = NSMenuItem(title: "开启喝水提醒", action: nil, keyEquivalent: "")
@@ -1072,6 +1061,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         autoUpdater.canUpdate = { [weak self] in self?.providerSwitchInProgress == false }
         autoUpdater.start()
         startProviderMonitoring()
+        refreshGeminiQuota()
         if waterReminderEnabled {
             resetWaterReminderSchedule()
         }
@@ -1154,6 +1144,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.addItem(deepSeekQuotaTitleItem)
         menu.addItem(deepSeekBalanceItem)
         menu.addItem(deepSeekUpdateItem)
+        if agy != nil {
+            menu.addItem(.separator())
+            let geminiItem = menu.addItem(withTitle: "打开 agy + Gemini 4 Neon", action: #selector(openGemini), keyEquivalent: "")
+            geminiItem.target = self
+            menu.addItem(geminiFiveHourItem)
+            menu.addItem(geminiWeekItem)
+        }
         menu.addItem(.separator())
 
         usageItem.action = #selector(openUsagePage)
@@ -1269,10 +1266,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             } else {
                 statusItem.button?.title = deepSeekHasError ? "⚠︎" : "…"
             }
-        case .apiopencc:
-            statusItem.button?.title = "apiopencc"
-        case .felixxxxx:
-            statusItem.button?.title = "Felixxxxx"
         case nil:
             statusItem.button?.title = "—"
         case .official:
@@ -1507,7 +1500,51 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
+    @objc private func openGemini() {
+        guard let script = Bundle.main.url(forResource: "gemini", withExtension: "command"),
+              let terminal = NSWorkspace.shared.urlForApplication(withBundleIdentifier: "com.apple.Terminal") else {
+            NSSound.beep()
+            return
+        }
+        NSWorkspace.shared.open([script], withApplicationAt: terminal,
+                                configuration: NSWorkspace.OpenConfiguration())
+    }
+
+    private func refreshGeminiQuota() {
+        guard let agy, !geminiRefreshing, Date().timeIntervalSince(geminiRefreshStarted) >= 60 else { return }
+        geminiRefreshing = true
+        geminiRefreshStarted = Date()
+        DispatchQueue.global(qos: .utility).async {
+            let process = Process()
+            process.executableURL = agy
+            process.arguments = ["--model", "gemini-4-neon-high", "--print-timeout", "20s", "-p", "/usage"]
+            process.currentDirectoryURL = FileManager.default.temporaryDirectory
+            let result = try? CapturedProcess.run(process, timeout: 25)
+            let windows = Self.geminiWindows(result?.status == 0 ? result?.stdout ?? "" : "")
+            DispatchQueue.main.async {
+                self.geminiRefreshing = false
+                self.geminiFiveHourItem.title = self.detailTitle(label: "5 小时", window: windows["Five Hour Limit Remaining"])
+                self.geminiWeekItem.title = self.detailTitle(label: "一周", window: windows["Weekly Limit Remaining"])
+            }
+        }
+    }
+
+    static func geminiWindows(_ output: String) -> [String: RateLimitWindow] {
+        var windows: [String: RateLimitWindow] = [:]
+        let formatter = ISO8601DateFormatter()
+        for line in output.split(whereSeparator: \.isNewline) {
+            let fields = line.split(separator: "\t", omittingEmptySubsequences: false)
+            guard fields.count == 4, fields[0] == "Gemini Models", fields[2].last == "%",
+                  let remaining = Int(fields[2].dropLast()), (0...100).contains(remaining) else { continue }
+            let date = formatter.date(from: String(fields[3]))
+            windows[String(fields[1])] = RateLimitWindow(usedPercent: 100 - remaining, windowDurationMins: nil,
+                resetsAt: date.flatMap { $0.timeIntervalSince1970 > 0 ? $0 : nil })
+        }
+        return windows
+    }
+
     func menuWillOpen(_ menu: NSMenu) {
+        refreshGeminiQuota()
         refreshCurrentProvider()
         renderCurrentQuota()
     }

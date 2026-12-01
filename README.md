@@ -7,8 +7,9 @@
 ## 功能
 
 - 菜单栏只显示当前模型供应商的额度信息；下拉菜单仍提供已配置供应商的额度详情。重置倒计时满一天按天和小时显示，不足一天时精确到小时和分钟。
-- 可在 OpenAI 官方、DeepSeek 官方、apiopencc 和 Felixxxxx 之间切换；同步切换本机近 7 日活跃会话，并自动重启正在运行的 Codex。
+- 可在 OpenAI 官方和 DeepSeek 官方 之间切换；同步切换本机近 7 日活跃会话，并自动重启正在运行的 Codex。
 - 切换到 DeepSeek 官方时，菜单栏显示账户余额（`¥` 金额），每分钟刷新；余额来自 `GET /user/balance`，读取本机 `~/.codex/codex-switch/deepseek-key`（或 `DEEPSEEK_API_KEY`），不显示密钥。
+- 已安装并登录 agy 时，可从菜单在终端打开 Gemini 4 Neon（High）的独立对话。菜单显示 Gemini 模型组的 5 小时和每周剩余额度及重置时间。启动和打开菜单时从 agy 的 /usage 读取，两次查询至少间隔一分钟。
 - 仅配置 OpenAI 时自动隐藏模型供应商切换入口。
 - 每 15 秒同步外部渠道切换，打开菜单时立即检查；读取失败时标明“上次数据”并在菜单栏显示警告。
 - 每小时独立检查 GitHub 更新；下载或安装失败后下一小时重试，安装失败自动回滚。
@@ -16,7 +17,7 @@
 - 喝水时显示 30 秒置顶倒计时。
 - 跟随 ChatGPT/Codex 自动启动。
 - 可用 `codex-quota-bar` 或 `codex-bar` 命令启动或重启应用。
-- 菜单中的用量入口随当前渠道变化：OpenAI 官方跳到 Codex 用量页面，DeepSeek 跳到开放平台用量页面，apiopencc 与 Felixxxxx 跳到各自控制台或网关；另可打开 Tibo 的 X 主页。
+- 菜单中的用量入口随当前渠道变化：OpenAI 官方跳到 Codex 用量页面，DeepSeek 跳到开放平台用量页面；另可打开 Tibo 的 X 主页。
 
 ## 安装与更新
 

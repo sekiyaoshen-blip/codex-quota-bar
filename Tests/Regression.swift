@@ -77,6 +77,8 @@ func testUpdaterRetry() {
 func testMenusAndProviderRefresh() throws {
     _ = NSApplication.shared
     let delegate = AppDelegate()
+    let gemini = AppDelegate.geminiWindows("Gemini Models\tWeekly Limit Remaining\t97%\t2026-12-08T07:21:49Z\nClaude and GPT models\tWeekly Limit Remaining\t100%\t1970-01-01T00:00:00Z")
+    require(gemini["Weekly Limit Remaining"]?.remainingPercent == 97, "Incorrect Gemini quota group")
     delegate.configureMenu()
     delegate.configureClients()
     delegate.currentProvider = .official
@@ -108,7 +110,7 @@ func testMenusAndProviderRefresh() throws {
     try FileManager.default.createDirectory(at: script.deletingLastPathComponent(), withIntermediateDirectories: true)
     try "#!/bin/bash\n/bin/cat \"$CODEX_HOME/fixture-status\"\n".write(to: script, atomically: true, encoding: .utf8)
     func provider(_ value: String) throws {
-        try "模型 provider : \(value)\napiopencc access: 已配置\nFelixxxxx access: 已配置\n"
+        try "模型 provider : \(value)\nDeepSeek vault: 已保存密钥\n"
             .write(to: fixture.appendingPathComponent("fixture-status"), atomically: true, encoding: .utf8)
     }
     try provider("official")
@@ -116,20 +118,20 @@ func testMenusAndProviderRefresh() throws {
     awaitResult { !delegate.providerRefreshInProgress }
     require(delegate.currentProvider == .official, "Initial channel incorrect")
     require(delegate.providerRefreshTimer?.timeInterval == 15, "Refresh timer interval incorrect")
-    try provider("apiopencc")
+    try provider("deepseek")
     delegate.providerRefreshTimer?.fire()
     awaitResult { !delegate.providerRefreshInProgress }
-    require(delegate.currentProvider == .apiopencc && delegate.statusItem.button?.title == "apiopencc",
+    require(delegate.currentProvider == .deepseek,
             "External channel change did not update status")
     try provider("felixxxxx")
     delegate.menuWillOpen(delegate.statusItem.menu!)
     awaitResult { !delegate.providerRefreshInProgress }
-    require(delegate.currentProvider == .felixxxxx, "Opening menu did not refresh channel")
+    require(delegate.currentProvider == nil, "Opening menu did not refresh channel")
     try provider("official")
     delegate.refreshCurrentProvider()
     delegate.providerRefreshGeneration += 1
     awaitResult { !delegate.providerRefreshInProgress }
-    require(delegate.currentProvider == .felixxxxx, "Old status response overwrote newer switch")
+    require(delegate.currentProvider == nil, "Old status response overwrote newer switch")
     try "invalid status\n".write(to: fixture.appendingPathComponent("fixture-status"), atomically: true, encoding: .utf8)
     delegate.refreshCurrentProvider()
     awaitResult { !delegate.providerRefreshInProgress }
