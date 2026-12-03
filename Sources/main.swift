@@ -1026,7 +1026,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let agy = LocalExecutable.find("agy")
     private let geminiFiveHourItem = NSMenuItem(title: "5 小时：读取中…", action: nil, keyEquivalent: "")
     private let geminiWeekItem = NSMenuItem(title: "一周：读取中…", action: nil, keyEquivalent: "")
-    private var geminiRefreshStarted = Date.distantPast
+    private var geminiRefreshTimer: Timer?
     private var geminiRefreshing = false
     private let usageItem = NSMenuItem(title: "打开 Codex 用量页面", action: nil, keyEquivalent: "")
     private let waterReminderRootItem = NSMenuItem(title: "喝水提醒：已关闭", action: nil, keyEquivalent: "")
@@ -1103,6 +1103,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        geminiRefreshTimer?.invalidate()
         waterReminderTimer?.invalidate()
         providerRefreshTimer?.invalidate()
         hydrationOverlay.stop()
@@ -1500,9 +1501,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     private func refreshGeminiQuota() {
-        guard let agy, !geminiRefreshing, Date().timeIntervalSince(geminiRefreshStarted) >= 60 else { return }
+        guard let agy, !geminiRefreshing else { return }
         geminiRefreshing = true
-        geminiRefreshStarted = Date()
+        geminiRefreshTimer?.invalidate()
+        let nextRefresh = Date().addingTimeInterval(60)
         DispatchQueue.global(qos: .utility).async {
             let process = Process()
             process.executableURL = agy
@@ -1512,6 +1514,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             let windows = Self.geminiWindows(result?.status == 0 ? result?.stdout ?? "" : "")
             DispatchQueue.main.async {
                 self.geminiRefreshing = false
+                let timer = Timer(fire: nextRefresh, interval: 0, repeats: false) { [weak self] _ in
+                    self?.refreshGeminiQuota()
+                }
+                self.geminiRefreshTimer = timer
+                RunLoop.main.add(timer, forMode: .common)
                 self.geminiFiveHourItem.title = self.detailTitle(label: "5 小时", window: windows["Five Hour Limit Remaining"])
                 self.geminiWeekItem.title = self.detailTitle(label: "一周", window: windows["Weekly Limit Remaining"])
             }
@@ -1533,7 +1540,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     func menuWillOpen(_ menu: NSMenu) {
-        refreshGeminiQuota()
+        if let timer = geminiRefreshTimer, timer.fireDate <= Date() {
+            refreshGeminiQuota()
+        }
         refreshCurrentProvider()
         renderCurrentQuota()
     }
