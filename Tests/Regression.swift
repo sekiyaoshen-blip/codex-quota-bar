@@ -74,6 +74,52 @@ func testUpdaterRetry() {
     print("PASS: update failure retry, hourly throttle, legacy skip, independent timer, stop")
 }
 
+func testSilentGeminiRetry() throws {
+    _ = NSApplication.shared
+    let fixture = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    try FileManager.default.createDirectory(at: fixture, withIntermediateDirectories: false)
+    defer { try? FileManager.default.removeItem(at: fixture) }
+    let agy = fixture.appendingPathComponent("agy")
+    try #"""
+    #!/bin/sh
+    [ "$#" = 1 ] && [ "$1" = usage ] || exit 2
+    /usr/bin/open -h >/dev/null 2>&1
+    [ "$?" = 126 ] || exit 3
+    /bin/cat "$0.data"
+    [ ! -e "$0.offline" ]
+    """#.write(to: agy, atomically: true, encoding: .utf8)
+    try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: agy.path)
+    let previousPath = ProcessInfo.processInfo.environment["PATH"] ?? ""
+    setenv("PATH", fixture.path + ":" + previousPath, 1)
+    let delegate = AppDelegate()
+    setenv("PATH", previousPath, 1)
+    defer {
+        delegate.geminiRefreshTimer?.invalidate()
+        NSStatusBar.system.removeStatusItem(delegate.statusItem)
+    }
+    func writeQuota(_ percent: Int) throws {
+        try "Gemini Models\tWeekly Limit Remaining\t\(percent)%\t1970-01-01T00:00:00Z\n"
+            .write(to: agy.appendingPathExtension("data"), atomically: true, encoding: .utf8)
+    }
+    try writeQuota(45)
+    delegate.refreshGeminiQuota()
+    awaitResult { !delegate.geminiRefreshing }
+    require(delegate.geminiWeekItem.title.contains("45%"), "Silent quota query failed")
+    let offline = agy.appendingPathExtension("offline")
+    try Data().write(to: offline)
+    try writeQuota(19)
+    delegate.geminiRefreshTimer?.fire()
+    awaitResult { !delegate.geminiRefreshing }
+    require(delegate.geminiWeekItem.title.contains("45%"), "Failed refresh overwrote prior quota")
+    let delay = delegate.geminiRefreshTimer?.fireDate.timeIntervalSinceNow ?? 0
+    require((55...61).contains(delay), "Failed query did not schedule a retry in one minute")
+    try FileManager.default.removeItem(at: offline)
+    delegate.geminiRefreshTimer?.fire()
+    awaitResult { !delegate.geminiRefreshing }
+    require(delegate.geminiWeekItem.title.contains("19%"), "Scheduled retry did not recover")
+    print("PASS: Gemini silent query, blocked opener, retained quota and automatic retry")
+}
+
 func testMenusAndProviderRefresh() throws {
     _ = NSApplication.shared
     let delegate = AppDelegate()
@@ -146,6 +192,7 @@ func testMenusAndProviderRefresh() throws {
 do {
     try testProcessCapture()
     testUpdaterRetry()
+    try testSilentGeminiRetry()
     try testMenusAndProviderRefresh()
     print("RUNTIME_REGRESSION_OK")
 } catch {

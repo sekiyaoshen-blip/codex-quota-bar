@@ -1024,8 +1024,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let openAIUpdateItem = NSMenuItem(title: "OpenAI：读取中…", action: nil, keyEquivalent: "")
     private let deepSeekUpdateItem = NSMenuItem(title: "DeepSeek：读取中…", action: nil, keyEquivalent: "")
     private let agy = LocalExecutable.find("agy")
-    private let geminiFiveHourItem = NSMenuItem(title: "5 小时：读取中…", action: nil, keyEquivalent: "")
-    private let geminiWeekItem = NSMenuItem(title: "一周：读取中…", action: nil, keyEquivalent: "")
+    private let geminiFiveHourItem = NSMenuItem(title: "5 小时：暂无数据", action: nil, keyEquivalent: "")
+    private let geminiWeekItem = NSMenuItem(title: "一周：暂无数据", action: nil, keyEquivalent: "")
     private var geminiRefreshTimer: Timer?
     private var geminiRefreshing = false
     private let usageItem = NSMenuItem(title: "打开 Codex 用量页面", action: nil, keyEquivalent: "")
@@ -1507,18 +1507,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let nextRefresh = Date().addingTimeInterval(60)
         DispatchQueue.global(qos: .utility).async {
             let process = Process()
-            process.executableURL = agy
-            process.arguments = ["--model", "gemini-4-neon-high", "--print-timeout", "20s", "-p", "/usage"]
+            // The dedicated usage command only tries silent authentication.
+            // Also prevent this background process and its children from invoking macOS open.
+            process.executableURL = URL(fileURLWithPath: "/usr/bin/sandbox-exec")
+            let profile = #"(version 1)(allow default)(deny process-exec (literal "/usr/bin/open"))"#
+            process.arguments = ["-p", profile, agy.path, "usage"]
             process.currentDirectoryURL = FileManager.default.temporaryDirectory
             let result = try? CapturedProcess.run(process, timeout: 25)
             let windows = Self.geminiWindows(result?.status == 0 ? result?.stdout ?? "" : "")
             DispatchQueue.main.async {
                 self.geminiRefreshing = false
-                let timer = Timer(fire: nextRefresh, interval: 0, repeats: false) { [weak self] _ in
+                let retryDate = windows.isEmpty ? Date().addingTimeInterval(60) : nextRefresh
+                let timer = Timer(fire: retryDate, interval: 0, repeats: false) { [weak self] _ in
                     self?.refreshGeminiQuota()
                 }
                 self.geminiRefreshTimer = timer
                 RunLoop.main.add(timer, forMode: .common)
+                guard !windows.isEmpty else { return }
                 self.geminiFiveHourItem.title = self.detailTitle(label: "5 小时", window: windows["Five Hour Limit Remaining"])
                 self.geminiWeekItem.title = self.detailTitle(label: "一周", window: windows["Weekly Limit Remaining"])
             }
