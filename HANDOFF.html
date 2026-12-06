@@ -1,0 +1,62 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>codex-quota-bar · 2026-12-06 项目交接</title>
+<style>
+:root{color-scheme:light;--ink:#182f36;--soft:#4b6268;--line:#d7dfdc;--accent:#006554;--paper:#fffefa}
+*{box-sizing:border-box}
+body{margin:0;background:#f3f4ef;color:var(--ink);font:16px/1.85 "Source Sans 3","PingFang SC","Microsoft YaHei",sans-serif;overflow-wrap:anywhere}
+main{max-width:900px;margin:36px auto;padding:44px clamp(24px,5vw,72px);background:var(--paper);border:1px solid var(--line);border-top:5px solid var(--accent);border-radius:8px}
+h1,h2,p,ul{margin:0}
+.date,.period,.meta{color:var(--soft);font-size:.88rem}
+.date,time{font-variant-numeric:tabular-nums}
+h1{font-size:clamp(1.8rem,5vw,2.8rem);line-height:1.3;margin:.3rem 0 1rem;letter-spacing:-.025em}
+.meta{max-width:45em}
+nav{display:flex;gap:8px 24px;flex-wrap:wrap;border-block:1px solid var(--line);margin-top:24px;padding:12px 0;font-size:.94rem}
+a{color:var(--accent);text-decoration-thickness:1px;text-underline-offset:.22em}
+nav a{text-decoration:none}a:hover{text-decoration:underline}
+:focus-visible{outline:3px solid #b05d13;outline-offset:3px}
+section{padding:28px 0;border-bottom:1px solid var(--line);scroll-margin-top:1rem}
+h2{font-size:1.3rem;line-height:1.45;margin-bottom:12px}.period{margin:-6px 0 16px}
+ul{padding-left:1.3em}li::marker{color:#598479}li+li,p+p{margin-top:12px}
+.events{padding:0;list-style:none}.events li{display:grid;grid-template-columns:6.8em 1fr;gap:12px}.events time{font-weight:650;color:var(--accent)}
+code{font: .85em "IBM Plex Mono",ui-monospace,monospace;color:#415a60;background:#edf1ef;padding:2px 5px;border-radius:4px}
+.action{margin-top:28px;padding:20px 24px;border:1px solid #b6d5c7;border-left:4px solid var(--accent);border-radius:6px;background:#f0f7f2}
+.action-head{display:flex;gap:12px;align-items:center;justify-content:space-between;margin-bottom:12px;flex-wrap:wrap}.action h2{margin:0}.action p{user-select:text}
+button{font:inherit;font-weight:600;font-size:.9rem;line-height:1.3;border:0;border-radius:5px;color:white;background:var(--accent);padding:10px 15px;cursor:pointer}
+@media(max-width:650px){main{margin:0;border:0;border-top:4px solid var(--accent);border-radius:0;padding:24px 18px}nav{gap:4px 16px}section{padding:22px 0}.events li{grid-template-columns:1fr;gap:0}.action{padding:16px}}
+@media print{body,main{background:white}main{border:0;margin:0;max-width:none;padding:0}nav,button{display:none}h2{break-after:avoid}.action,li{break-inside:avoid}}
+</style>
+</head>
+<body><main>
+<header><p class="date"><time datetime="2026-12-06">2026 年 12 月 6 日</time></p>
+<h1>codex-quota-bar · 项目交接</h1><p class="meta">按北京时间（UTC+8）归日，每天 05:00 起算，次日 05:00 起计入新一天。近七个完整交付日从 11 月 29 日 05:00 至 12 月 6 日 05:00 之前。</p>
+<nav aria-label="交接目录"><a href="#done">昨日已完成</a><a href="#rules">决策与约束</a><a href="#issues">当前卡点</a><a href="#next">今天的 AI 指令 ↓</a></nav></header>
+<section id="done"><h2>昨日已完成</h2><p class="period">12 月 5 日 05:00 至 12 月 6 日 05:00 之前</p>
+<ul class="events"><li><time>13:53</time><div>提交了 1.7.3 的修复（<code>50bbbcd</code>）。13:54 的交付回复确认新版已在本机运行，代码已推送，自动构建通过。断网或无法读取登录状态时，后台保留上次额度，下一分钟静默重试；已验证查询恢复后的刷新行为，以及安装版会按时发起下一轮查询。<a href="https://github.com/sekiyaoshen-blip/codex-quota-bar/actions/runs/47486163361">构建记录</a></div></li></ul></section>
+<section id="rules"><h2>关键产品和架构决策与约束</h2><p>Gemini 菜单展示模型组的 5 小时及每周剩余额度和重置时间。菜单关闭时仍每分钟后台查询一次；失败时保留上次有效数据，下一轮静默重试。后台查询不打开 Google 登录页，菜单也已移除启动 agy 的入口。相关提交 <code>f6ae2f4</code>、<code>aaa6ba3</code>、<code>50bbbcd</code>。<a href="README.md">刷新行为</a></p></section>
+<section id="issues"><h2>当前卡点与正在解决的问题</h2><p>没有记录到阻塞发布的问题。旧版曾在 Mac 唤醒、网络尚未恢复时打开 Google 登录页。1.7.3 已通过失败与恢复测试；本周记录中还没有一次新版自然睡眠唤醒后的完整现场对照。</p></section>
+<section class="action" id="next"><div class="action-head"><h2>今天第一步直接发给 AI</h2><button type="button" id="copy" aria-live="polite" hidden>复制指令</button></div>
+<p id="prompt">请核对 1.7.3 安装后的最近一次自然唤醒。把唤醒时间、下一次 Gemini 额度查询及恢复时间，与同期是否新增 Google 登录页对齐。保留已打开标签页重载和新开标签页的区别。若没有可核实的样本，写明缺哪一项证据即可。</p></section>
+</main><script>
+const button = document.getElementById('copy');
+const promptText = document.getElementById('prompt');
+button.hidden = false;
+button.addEventListener('click', async () => {
+  try {
+    await navigator.clipboard.writeText(promptText.textContent);
+    button.textContent = '已复制';
+  } catch {
+    const range = document.createRange();
+    range.selectNodeContents(promptText);
+    const selection = window.getSelection();
+    selection.removeAllRanges();
+    selection.addRange(range);
+    let copied = false;
+    try { copied = document.execCommand('copy'); } catch {}
+    button.textContent = copied ? '已复制' : '已选中，请手动复制';
+  }
+});
+</script></body></html>
