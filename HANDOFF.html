@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>codex-quota-bar · 2026-12-09 项目交接</title>
+<title>codex-quota-bar · 2026-12-10 项目交接</title>
 <style>
 :root{color-scheme:light;--ink:#182f36;--soft:#4b6268;--line:#d7dfdc;--accent:#006554;--paper:#fffefa}
 *{box-sizing:border-box}
@@ -38,10 +38,10 @@ mark[data-handoff-edit]{background:#ffebad;color:inherit;border-bottom:1px solid
 [data-handoff-anchor]{scroll-margin-top:1rem}
 </style></head>
 <body><main>
-<header><p class="date"><time datetime="2026-12-09">2026 年 12 月 9 日</time></p>
-<h1>codex-quota-bar · 项目交接</h1><p class="meta">按北京时间（UTC+8）归日，每天 05:00 起算。近七个完整交付日从 12 月 2 日 05:00 至 12 月 9 日 05:00 之前。</p>
+<header><p class="date"><time datetime="2026-12-10">2026 年 12 月 10 日</time></p>
+<h1>codex-quota-bar · 项目交接</h1><p class="meta">按北京时间（UTC+8）归日，每天 05:00 起算。近七个完整交付日从 12 月 3 日 05:00 至 12 月 10 日 05:00 之前。</p>
 <nav aria-label="交接目录"><a href="#done">昨日已完成</a><a href="#rules">决策与约束</a><a href="#issues">当前卡点</a><a href="#next">今天的 AI 指令 ↓</a></nav><aside class="handoff-updates" data-handoff-ui="" aria-label="本次更新"><strong>本次更新 · 正文无变化</strong></aside></header>
-<section id="done"><h2>昨日已完成</h2><p class="period">12 月 8 日 05:00 至 12 月 9 日 05:00 之前</p>
+<section id="done"><h2>昨日已完成</h2><p class="period">12 月 9 日 05:00 至 12 月 10 日 05:00 之前</p>
 <p>该交付日未发现新版本。最近一次在 12 月 5 日 13:54，1.7.3 已安装运行并通过自动构建，已验证 Gemini 额度查询失败后的静默重试和恢复刷新。提交 <code>50bbbcd</code>。<a href="https://github.com/sekiyaoshen-blip/codex-quota-bar/actions/runs/47486163361">构建记录</a></p></section>
 <section id="rules"><h2>关键产品和架构决策与约束</h2><p>Gemini 菜单展示模型组的 5 小时及每周剩余额度和重置时间。菜单关闭时仍每分钟后台查询一次；失败时保留上次有效数据，下一轮静默重试。后台查询不打开 Google 登录页，菜单也已移除启动 agy 的入口。相关提交 <code>f6ae2f4</code>、<code>aaa6ba3</code>、<code>50bbbcd</code>。<a href="README.md">刷新行为</a></p></section>
 <section id="issues"><h2>当前卡点与正在解决的问题</h2><p>没有记录到阻塞发布的问题。旧版曾在 Mac 唤醒、网络尚未恢复时打开 Google 登录页。1.7.3 已通过失败与恢复测试；本周记录中还没有一次新版自然睡眠唤醒后的完整现场对照。</p></section>
