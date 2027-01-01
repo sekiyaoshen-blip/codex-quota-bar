@@ -1,4 +1,4 @@
-"""Compile isolated AppKit regressions; never switch the user's real channels."""
+"""Compile isolated AppKit regressions; use isolated quota fixtures."""
 import os
 from pathlib import Path
 import re
@@ -18,5 +18,4 @@ with tempfile.TemporaryDirectory(prefix='quota-regression-') as directory:
     subprocess.run(['swiftc', '-framework', 'AppKit', str(fixture / 'main.swift'),
                     '-o', str(executable)], check=True, timeout=90)
     environment = dict(os.environ, CODEX_HOME=directory)
-    environment.pop('DEEPSEEK_API_KEY', None)
     subprocess.run([str(executable)], env=environment, check=True, timeout=45)

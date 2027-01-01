@@ -64,11 +64,7 @@ func testUpdaterRetry() {
     defaults.set(Date(), forKey: "last_check_time")
     updater.start()
     require(updater.checkTimer != nil, "Updater lacks an independent timer")
-    updater.canUpdate = { false }
-    updater.finishCheck(result: .success("3.0"), at: now.addingTimeInterval(7202))
-    require(attempts == 2, "Update launched during a channel migration")
     updater.stop()
-    updater.canUpdate = { true }
     updater.finishCheck(result: .success("3.0"), at: now.addingTimeInterval(7203))
     require(attempts == 2 && updater.checkTimer == nil, "Stopped updater still launched")
     print("PASS: update failure retry, hourly throttle, legacy skip, independent timer, stop")
@@ -120,80 +116,41 @@ func testSilentGeminiRetry() throws {
     print("PASS: Gemini silent query, blocked opener, retained quota and automatic retry")
 }
 
-func testMenusAndProviderRefresh() throws {
+func testQuotaMenu() {
     _ = NSApplication.shared
     let delegate = AppDelegate()
     let gemini = AppDelegate.geminiWindows("Gemini Models\tWeekly Limit Remaining\t97%\t2026-12-08T07:21:49Z\nClaude and GPT models\tWeekly Limit Remaining\t100%\t1970-01-01T00:00:00Z")
     require(gemini["Weekly Limit Remaining"]?.remainingPercent == 97, "Incorrect Gemini quota group")
     delegate.configureMenu()
     delegate.configureClients()
-    delegate.currentProvider = .official
+    defer { NSStatusBar.system.removeStatusItem(delegate.statusItem) }
     let snapshot = RateLimitSnapshot(fiveHour: nil,
-        weekly: RateLimitWindow(usedPercent: 1, windowDurationMins: 10080, resetsAt: nil),
-        resetCreditsCount: 2)
-    let balance = DeepSeekBalanceSnapshot(currency: "CNY", total: 10)
+        weekly: RateLimitWindow(usedPercent: 7, windowDurationMins: 10080, resetsAt: nil),
+        resetCreditsCount: 0)
     delegate.client.onSnapshot?(snapshot, false)
-    delegate.deepSeekClient.onSnapshot?(balance)
+    require(delegate.statusItem.button?.title == "93%·↻0" && delegate.usageItem.isEnabled,
+            "Weekly quota or usage page unavailable")
+    require(delegate.fiveHourItem.isHidden && !delegate.weekItem.isHidden
+            && delegate.weekItem.title.contains("93%") && delegate.resetCreditsItem.title.contains("0"),
+            "Weekly-only quota rendered incorrectly")
+    require(delegate.statusItem.menu?.items.allSatisfy { !$0.hasSubmenu } == true,
+            "Unexpected submenu in quota menu")
     delegate.client.onStateChange?(.error("fixture offline"))
-    delegate.deepSeekClient.onSnapshot?(balance)
-    require(delegate.openAIHasError && !delegate.openAIUpdateItem.isHidden,
-            "Other provider's success cleared OpenAI failure")
-    require(delegate.weekItem.title.contains("上次数据")
-            && delegate.statusItem.button!.title.hasPrefix("⚠︎"), "Stale data has no warning")
-    delegate.currentProvider = .deepseek
-    delegate.deepSeekClient.onStateChange?(.error("fixture offline"))
-    delegate.client.onSnapshot?(snapshot, false)
     delegate.renderCurrentQuota()
-    require(delegate.deepSeekHasError && !delegate.deepSeekUpdateItem.isHidden,
-            "Cached redraw cleared DeepSeek failure")
-    require(delegate.deepSeekBalanceItem.title.contains("上次数据"), "Stale balance not marked")
-    delegate.deepSeekClient.onSnapshot?(balance)
-    require(!delegate.deepSeekHasError && delegate.deepSeekUpdateItem.isHidden
-            && !delegate.deepSeekBalanceItem.title.contains("上次数据"), "Recovery did not clear warning")
-
-    let fixture = URL(fileURLWithPath: ProcessInfo.processInfo.environment["CODEX_HOME"]!)
-    let script = fixture.appendingPathComponent("skills/model-switch/scripts/codex-switch.sh")
-    try FileManager.default.createDirectory(at: script.deletingLastPathComponent(), withIntermediateDirectories: true)
-    try "#!/bin/bash\n/bin/cat \"$CODEX_HOME/fixture-status\"\n".write(to: script, atomically: true, encoding: .utf8)
-    func provider(_ value: String) throws {
-        try "模型 provider : \(value)\nDeepSeek vault: 已保存密钥\n"
-            .write(to: fixture.appendingPathComponent("fixture-status"), atomically: true, encoding: .utf8)
-    }
-    try provider("official")
-    delegate.startProviderMonitoring()
-    awaitResult { !delegate.providerRefreshInProgress }
-    require(delegate.currentProvider == .official, "Initial channel incorrect")
-    require(delegate.providerRefreshTimer?.timeInterval == 15, "Refresh timer interval incorrect")
-    try provider("deepseek")
-    delegate.providerRefreshTimer?.fire()
-    awaitResult { !delegate.providerRefreshInProgress }
-    require(delegate.currentProvider == .deepseek,
-            "External channel change did not update status")
-    try provider("felixxxxx")
-    delegate.menuWillOpen(delegate.statusItem.menu!)
-    awaitResult { !delegate.providerRefreshInProgress }
-    require(delegate.currentProvider == nil, "Opening menu did not refresh channel")
-    try provider("official")
-    delegate.refreshCurrentProvider()
-    delegate.providerRefreshGeneration += 1
-    awaitResult { !delegate.providerRefreshInProgress }
-    require(delegate.currentProvider == nil, "Old status response overwrote newer switch")
-    try "invalid status\n".write(to: fixture.appendingPathComponent("fixture-status"), atomically: true, encoding: .utf8)
-    delegate.refreshCurrentProvider()
-    awaitResult { !delegate.providerRefreshInProgress }
-    require(delegate.currentProvider == nil && delegate.statusItem.button?.title == "—",
-            "Failed channel query still displayed old channel")
-    delegate.providerRefreshTimer?.invalidate()
-    delegate.deepSeekClient.stop()
-    NSStatusBar.system.removeStatusItem(delegate.statusItem)
-    print("PASS: stale/recovered menu state, external channel polling, menu refresh, racing response")
+    require(delegate.weekItem.title.contains("上次数据")
+            && delegate.statusItem.button?.title.hasPrefix("⚠︎") == true,
+            "Stale quota missing warning after redraw")
+    delegate.client.onSnapshot?(snapshot, false)
+    require(delegate.statusItem.button?.title == "93%·↻0"
+            && !delegate.weekItem.title.contains("上次数据"), "Recovery did not clear warning")
+    print("PASS: weekly-only OpenAI quota, zero reset credits, stale warning and recovery")
 }
 
 do {
     try testProcessCapture()
     testUpdaterRetry()
     try testSilentGeminiRetry()
-    try testMenusAndProviderRefresh()
+    testQuotaMenu()
     print("RUNTIME_REGRESSION_OK")
 } catch {
     fputs("Regression failure: \(error)\n", stderr)

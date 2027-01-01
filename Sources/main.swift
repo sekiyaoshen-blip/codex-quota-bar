@@ -16,57 +16,6 @@ struct RateLimitSnapshot {
     let resetCreditsCount: Int?
 }
 
-enum CodexProvider: String, CaseIterable {
-    case official
-    case deepseek
-
-    var displayName: String {
-        switch self {
-        case .official: return "OpenAI 官方"
-        case .deepseek: return "DeepSeek 官方"
-        }
-    }
-
-    var menuName: String {
-        switch self {
-        case .official: return "OpenAI"
-        case .deepseek: return "DeepSeek"
-        }
-    }
-
-    var usagePageTitle: String {
-        switch self {
-        case .official: return "打开 Codex 用量页面"
-        case .deepseek: return "打开 DeepSeek 用量页面"
-        }
-    }
-
-    var usagePageURL: URL? {
-        switch self {
-        case .official: return URL(string: "https://chatgpt.com/codex/settings/usage")
-        case .deepseek: return URL(string: "https://platform.deepseek.com/usage")
-        }
-    }
-}
-
-struct DeepSeekBalanceSnapshot {
-    let currency: String
-    let total: Double
-
-    var displayText: String {
-        switch currency.uppercased() {
-        case "CNY": return String(format: "¥%.2f", total)
-        case "USD": return String(format: "$%.2f", total)
-        default: return String(format: "%.2f %@", total, currency)
-        }
-    }
-}
-
-struct CodexProviderStatus {
-    let current: CodexProvider?
-    let available: Set<CodexProvider>
-}
-
 enum LocalExecutable {
     static func find(_ name: String) -> URL? {
         let home = FileManager.default.homeDirectoryForCurrentUser
@@ -146,251 +95,6 @@ enum CapturedProcess {
     }
 }
 
-final class CodexProviderSwitcher {
-    enum SwitchError: LocalizedError {
-        case missingScript
-        case failed(String)
-        case invalidStatus
-
-        var errorDescription: String? {
-            switch self {
-            case .missingScript: return "未找到 model-switch 切换脚本"
-            case .failed(let message): return message
-            case .invalidStatus: return "无法识别当前模型供应商"
-            }
-        }
-    }
-
-    private let queue = DispatchQueue(label: "com.seki.codexquotabar.provider-switcher")
-
-    func refresh(completion: @escaping (Result<CodexProviderStatus, Error>) -> Void) {
-        run(command: "status") { result in
-            completion(result.flatMap { output in
-                var current: CodexProvider?
-                var foundProvider = false
-                for rawLine in output.split(separator: "\n") {
-                    let line = String(rawLine)
-                    guard line.contains("模型 provider"), let colon = line.firstIndex(of: ":") else { continue }
-                    let value = line[line.index(after: colon)...]
-                        .trimmingCharacters(in: .whitespacesAndNewlines)
-                    current = CodexProvider(rawValue: value)
-                    foundProvider = !value.isEmpty
-                    break
-                }
-                guard foundProvider else { return .failure(SwitchError.invalidStatus) }
-
-                var available: Set<CodexProvider> = [.official]
-                if let current { available.insert(current) }
-                if output.contains("DeepSeek vault: 已保存密钥")
-                    || output.contains("有 OPENAI_API_KEY")
-                    || !(ProcessInfo.processInfo.environment["DEEPSEEK_API_KEY"] ?? "").isEmpty {
-                    available.insert(.deepseek)
-                }
-                return .success(CodexProviderStatus(current: current, available: available))
-            })
-        }
-    }
-
-    func activate(_ provider: CodexProvider, completion: @escaping (Result<String, Error>) -> Void) {
-        run(command: provider.rawValue, migrateRecent: true, completion: completion)
-    }
-
-    private func run(command: String, migrateRecent: Bool = false, completion: @escaping (Result<String, Error>) -> Void) {
-        queue.async {
-            guard let script = self.scriptURL() else {
-                DispatchQueue.main.async { completion(.failure(SwitchError.missingScript)) }
-                return
-            }
-
-            let process = Process()
-            process.executableURL = URL(fileURLWithPath: "/bin/bash")
-            process.arguments = [script.path, command]
-            if migrateRecent {
-                guard let python = LocalExecutable.find("python3"),
-                      let helper = Bundle.main.url(forResource: "switch-recent", withExtension: "py") else {
-                    DispatchQueue.main.async { completion(.failure(SwitchError.failed("缺少 Python 3 或会话迁移脚本"))) }
-                    return
-                }
-                process.executableURL = python
-                process.arguments = [helper.path, command]
-            }
-            do {
-                // Mutating migrations enforce their own deadline and roll back safely.
-                let captured = try CapturedProcess.run(process, timeout: migrateRecent ? nil : 10)
-                let result: Result<String, Error>
-                if captured.status == 0 {
-                    result = .success(captured.stdout)
-                } else {
-                    let message = captured.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
-                    result = .failure(SwitchError.failed(message.isEmpty ? "切换失败" : message))
-                }
-                DispatchQueue.main.async { completion(result) }
-            } catch {
-                DispatchQueue.main.async { completion(.failure(error)) }
-            }
-        }
-    }
-
-    private func scriptURL() -> URL? {
-        let script = codexHomeURL()
-            .appendingPathComponent("skills/model-switch/scripts/codex-switch.sh")
-        return FileManager.default.isReadableFile(atPath: script.path) ? script : nil
-    }
-
-    private func codexHomeURL() -> URL {
-        if let configured = ProcessInfo.processInfo.environment["CODEX_HOME"], !configured.isEmpty {
-            return URL(fileURLWithPath: configured, isDirectory: true)
-        }
-        return FileManager.default.homeDirectoryForCurrentUser
-            .appendingPathComponent(".codex", isDirectory: true)
-    }
-
-}
-
-final class DeepSeekBalanceClient {
-    enum State {
-        case starting
-        case ready
-        case error(String)
-    }
-
-    static let endpoint = URL(string: "https://api.deepseek.com/user/balance")!
-
-    var onSnapshot: ((DeepSeekBalanceSnapshot) -> Void)?
-    var onStateChange: ((State) -> Void)?
-
-    private let queue = DispatchQueue(label: "com.seki.codexquotabar.deepseek-balance")
-    private var refreshTimer: DispatchSourceTimer?
-    private var session: URLSession?
-    private var requestInFlight = false
-    private var active = false
-    private var stopped = false
-
-    func start() {
-        queue.async { [weak self] in
-            guard let self, self.refreshTimer == nil else { return }
-            self.stopped = false
-            let timer = DispatchSource.makeTimerSource(queue: self.queue)
-            timer.schedule(deadline: .now() + 60, repeating: 60, leeway: .seconds(2))
-            timer.setEventHandler { [weak self] in self?.requestBalance() }
-            timer.resume()
-            self.refreshTimer = timer
-        }
-    }
-
-    /// DeepSeek balance is only polled while DeepSeek is the active channel.
-    func setActive(_ value: Bool) {
-        queue.async { [weak self] in
-            guard let self, self.active != value else { return }
-            self.active = value
-            if value { self.requestBalance() }
-        }
-    }
-
-    func refresh() {
-        queue.async { [weak self] in self?.requestBalance() }
-    }
-
-    func stop() {
-        queue.sync {
-            stopped = true
-            refreshTimer?.cancel()
-            refreshTimer = nil
-            session?.invalidateAndCancel()
-            session = nil
-            requestInFlight = false
-        }
-    }
-
-    private func requestBalance() {
-        guard !stopped, active, !requestInFlight else { return }
-        guard let key = Self.storedKey() else {
-            publishState(.error("未找到 DeepSeek 密钥"))
-            return
-        }
-        requestInFlight = true
-
-        var request = URLRequest(url: Self.endpoint)
-        request.httpMethod = "GET"
-        request.timeoutInterval = 20
-        request.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization")
-        request.setValue("codex-quota-bar/1.6.6", forHTTPHeaderField: "User-Agent")
-
-        let configuration = URLSessionConfiguration.ephemeral
-        configuration.requestCachePolicy = .reloadIgnoringLocalCacheData
-        configuration.urlCache = nil
-        configuration.timeoutIntervalForRequest = 20
-        let session = URLSession(configuration: configuration)
-        self.session = session
-
-        session.dataTask(with: request) { [weak self] data, response, error in
-            guard let self else { return }
-            self.queue.async {
-                session.finishTasksAndInvalidate()
-                self.session = nil
-                self.requestInFlight = false
-                guard !self.stopped, self.active else { return }
-                if let error {
-                    self.publishState(.error(error.localizedDescription))
-                    return
-                }
-                guard let http = response as? HTTPURLResponse else {
-                    self.publishState(.error("DeepSeek 余额读取失败"))
-                    return
-                }
-                guard http.statusCode == 200, let data else {
-                    let message = http.statusCode == 401 || http.statusCode == 403
-                        ? "DeepSeek 密钥无效或已失效"
-                        : "DeepSeek 余额读取失败（HTTP \(http.statusCode)）"
-                    self.publishState(.error(message))
-                    return
-                }
-                guard let snapshot = Self.parseBalance(data) else {
-                    self.publishState(.error("DeepSeek 余额数据格式已变化"))
-                    return
-                }
-                self.publishSnapshot(snapshot)
-                self.publishState(.ready)
-            }
-        }.resume()
-    }
-
-    static func storedKey() -> String? {
-        if let environment = ProcessInfo.processInfo.environment["DEEPSEEK_API_KEY"]?
-            .trimmingCharacters(in: .whitespacesAndNewlines), !environment.isEmpty {
-            return environment
-        }
-        let codexHome = ProcessInfo.processInfo.environment["CODEX_HOME"]
-            .map { URL(fileURLWithPath: $0, isDirectory: true) }
-            ?? FileManager.default.homeDirectoryForCurrentUser
-                .appendingPathComponent(".codex", isDirectory: true)
-        let url = codexHome.appendingPathComponent("codex-switch/deepseek-key")
-        guard let contents = try? String(contentsOf: url, encoding: .utf8) else { return nil }
-        let trimmed = contents.trimmingCharacters(in: .whitespacesAndNewlines)
-        return trimmed.isEmpty ? nil : trimmed
-    }
-
-    static func parseBalance(_ data: Data) -> DeepSeekBalanceSnapshot? {
-        guard let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let infos = object["balance_infos"] as? [[String: Any]] else { return nil }
-        let preferred = infos.first { (($0["currency"] as? String) ?? "").uppercased() == "CNY" }
-            ?? infos.first
-        guard let info = preferred,
-              let currency = info["currency"] as? String,
-              let totalText = info["total_balance"] as? String,
-              let total = Double(totalText) else { return nil }
-        return DeepSeekBalanceSnapshot(currency: currency, total: total)
-    }
-
-    private func publishSnapshot(_ snapshot: DeepSeekBalanceSnapshot) {
-        DispatchQueue.main.async { [weak self] in self?.onSnapshot?(snapshot) }
-    }
-
-    private func publishState(_ state: State) {
-        DispatchQueue.main.async { [weak self] in self?.onStateChange?(state) }
-    }
-}
-
 final class NoRedirectSessionDelegate: NSObject, URLSessionTaskDelegate {
     func urlSession(
         _ session: URLSession,
@@ -400,148 +104,6 @@ final class NoRedirectSessionDelegate: NSObject, URLSessionTaskDelegate {
         completionHandler: @escaping (URLRequest?) -> Void
     ) {
         completionHandler(nil)
-    }
-}
-
-final class HydrationWindow: NSWindow {
-    override var canBecomeKey: Bool { true }
-}
-
-final class HydrationOverlayController {
-    private var windows: [HydrationWindow] = []
-    private var countdownLabels: [NSTextField] = []
-    private var countdownTimer: Timer?
-    private var endDate: Date?
-    private var completion: (() -> Void)?
-    private var previousApplication: NSRunningApplication?
-
-    var isShowing: Bool { endDate != nil }
-
-    @discardableResult
-    func show(duration: TimeInterval = 30, completion: @escaping () -> Void) -> Bool {
-        guard !isShowing else { return false }
-
-        self.completion = completion
-        previousApplication = NSWorkspace.shared.frontmostApplication
-        endDate = Date().addingTimeInterval(duration)
-        let mouseLocation = NSEvent.mouseLocation
-        let screen = NSScreen.screens.first { $0.frame.contains(mouseLocation) } ?? NSScreen.main
-        let visibleFrame = screen?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1_200, height: 800)
-        let size = NSSize(width: min(680, visibleFrame.width - 40), height: min(430, visibleFrame.height - 40))
-        let frame = NSRect(
-            x: visibleFrame.midX - size.width / 2,
-            y: visibleFrame.midY - size.height / 2,
-            width: size.width,
-            height: size.height
-        )
-        let window = HydrationWindow(
-            contentRect: frame,
-            styleMask: .borderless,
-            backing: .buffered,
-            defer: false,
-            screen: screen
-        )
-        window.level = .screenSaver
-        window.backgroundColor = .clear
-        window.isOpaque = false
-        window.hasShadow = true
-        window.ignoresMouseEvents = false
-        window.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .ignoresCycle]
-        window.contentView = makeContentView()
-        windows = [window]
-        bringToFront()
-
-        updateCountdown()
-        let timer = Timer(timeInterval: 0.1, target: self, selector: #selector(tick), userInfo: nil, repeats: true)
-        RunLoop.main.add(timer, forMode: .common)
-        countdownTimer = timer
-        return true
-    }
-
-    func stop() {
-        countdownTimer?.invalidate()
-        countdownTimer = nil
-        windows.forEach { $0.orderOut(nil) }
-        windows.removeAll()
-        countdownLabels.removeAll()
-        endDate = nil
-        let applicationToRestore = previousApplication
-        previousApplication = nil
-        if let applicationToRestore,
-           applicationToRestore.processIdentifier != ProcessInfo.processInfo.processIdentifier,
-           !applicationToRestore.isTerminated {
-            if #available(macOS 14.0, *) {
-                applicationToRestore.activate(options: [])
-            } else {
-                applicationToRestore.activate(options: [.activateIgnoringOtherApps])
-            }
-        }
-        let callback = completion
-        completion = nil
-        callback?()
-    }
-
-    private func makeContentView() -> NSView {
-        let view = NSView()
-        view.wantsLayer = true
-        view.layer?.backgroundColor = NSColor(calibratedWhite: 0.08, alpha: 0.96).cgColor
-        view.layer?.cornerRadius = 28
-        view.layer?.masksToBounds = true
-
-        let title = NSTextField(labelWithString: "该喝水了")
-        title.font = .systemFont(ofSize: 42, weight: .semibold)
-        title.textColor = .white
-        title.alignment = .center
-
-        let countdown = NSTextField(labelWithString: "30")
-        countdown.font = .monospacedDigitSystemFont(ofSize: 96, weight: .bold)
-        countdown.textColor = .white
-        countdown.alignment = .center
-        countdownLabels.append(countdown)
-
-        let hint = NSTextField(labelWithString: "别只盯着屏幕，去看看远方")
-        hint.font = .systemFont(ofSize: 22, weight: .regular)
-        hint.textColor = NSColor.white.withAlphaComponent(0.75)
-        hint.alignment = .center
-
-        let stack = NSStackView(views: [title, countdown, hint])
-        stack.orientation = .vertical
-        stack.alignment = .centerX
-        stack.spacing = 20
-        stack.translatesAutoresizingMaskIntoConstraints = false
-        view.addSubview(stack)
-        NSLayoutConstraint.activate([
-            stack.centerXAnchor.constraint(equalTo: view.centerXAnchor),
-            stack.centerYAnchor.constraint(equalTo: view.centerYAnchor)
-        ])
-        return view
-    }
-
-    @objc private func tick() {
-        bringToFront()
-        updateCountdown()
-    }
-
-    private func bringToFront() {
-        NSApp.activate(ignoringOtherApps: true)
-        windows.forEach {
-            $0.orderFrontRegardless()
-            $0.makeKey()
-        }
-    }
-
-    private func updateCountdown() {
-        guard let endDate else { return }
-        let remaining = max(0, endDate.timeIntervalSinceNow)
-        let seconds = Int(ceil(remaining))
-        countdownLabels.forEach { $0.stringValue = String(seconds) }
-        if remaining <= 0 {
-            stop()
-        }
-    }
-
-    deinit {
-        stop()
     }
 }
 
@@ -832,7 +394,6 @@ final class CodexRateLimitClient {
 }
 
 final class AutoUpdater {
-    var canUpdate: () -> Bool = { true }
     var isInstalling: Bool { updaterProcess?.isRunning == true }
     private enum DefaultsKey {
         static let lastCheckTime = "last_check_time"
@@ -878,7 +439,7 @@ final class AutoUpdater {
     }
 
     func checkIfNeeded(now: Date = Date()) {
-        guard !stopped, !isChecking, canUpdate(), updaterProcess?.isRunning != true else { return }
+        guard !stopped, !isChecking, updaterProcess?.isRunning != true else { return }
         if let lastCheck = defaults.object(forKey: DefaultsKey.lastCheckTime) as? Date {
             let elapsed = now.timeIntervalSince(lastCheck)
             if elapsed >= 0, elapsed < checkInterval { return }
@@ -934,7 +495,7 @@ final class AutoUpdater {
         currentSession?.finishTasksAndInvalidate()
         currentSession = nil
         isChecking = false
-        guard !stopped, canUpdate() else { return }
+        guard !stopped else { return }
         defaults.set(date, forKey: DefaultsKey.lastCheckTime)
 
         guard case .success(let latestVersion) = result,
@@ -1001,70 +562,31 @@ final class AutoUpdater {
 }
 
 final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
-    private enum WaterReminderDefaults {
-        static let enabled = "waterReminder.enabled"
-        static let intervalMinutes = "waterReminder.intervalMinutes"
-    }
-
     private let client = CodexRateLimitClient()
-    private let deepSeekClient = DeepSeekBalanceClient()
-    private let providerSwitcher = CodexProviderSwitcher()
     private let autoUpdater = AutoUpdater()
     private let statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
-    private let providerRootItem = NSMenuItem(title: "当前模型：正在识别…", action: nil, keyEquivalent: "")
-    private let providerStatusItem = NSMenuItem(title: "正在读取当前配置…", action: nil, keyEquivalent: "")
-    private let providerSectionSeparatorItem = NSMenuItem.separator()
     private let openAIQuotaTitleItem = NSMenuItem(title: "OpenAI", action: nil, keyEquivalent: "")
     private let fiveHourItem = NSMenuItem(title: "5 小时：等待数据", action: nil, keyEquivalent: "")
     private let weekItem = NSMenuItem(title: "一周：等待数据", action: nil, keyEquivalent: "")
     private let resetCreditsItem = NSMenuItem(title: "可用重置：等待数据", action: nil, keyEquivalent: "")
-    private let deepSeekSectionSeparatorItem = NSMenuItem.separator()
-    private let deepSeekQuotaTitleItem = NSMenuItem(title: "DeepSeek 官方", action: nil, keyEquivalent: "")
-    private let deepSeekBalanceItem = NSMenuItem(title: "余额：等待数据", action: nil, keyEquivalent: "")
     private let openAIUpdateItem = NSMenuItem(title: "OpenAI：读取中…", action: nil, keyEquivalent: "")
-    private let deepSeekUpdateItem = NSMenuItem(title: "DeepSeek：读取中…", action: nil, keyEquivalent: "")
     private let agy = LocalExecutable.find("agy")
     private let geminiFiveHourItem = NSMenuItem(title: "5 小时：暂无数据", action: nil, keyEquivalent: "")
     private let geminiWeekItem = NSMenuItem(title: "一周：暂无数据", action: nil, keyEquivalent: "")
     private var geminiRefreshTimer: Timer?
     private var geminiRefreshing = false
     private let usageItem = NSMenuItem(title: "打开 Codex 用量页面", action: nil, keyEquivalent: "")
-    private let waterReminderRootItem = NSMenuItem(title: "喝水提醒：已关闭", action: nil, keyEquivalent: "")
-    private let waterReminderToggleItem = NSMenuItem(title: "开启喝水提醒", action: nil, keyEquivalent: "")
-    private let nextWaterReminderItem = NSMenuItem(title: "下次提醒：—", action: nil, keyEquivalent: "")
-    private let hydrationOverlay = HydrationOverlayController()
     private var latestSnapshot: RateLimitSnapshot?
-    private var latestDeepSeekSnapshot: DeepSeekBalanceSnapshot?
-    private var currentProvider: CodexProvider?
-    private var availableProviders: Set<CodexProvider> = [.official]
-    private var providerItems: [CodexProvider: NSMenuItem] = [:]
     private var openAIHasError = false
-    private var deepSeekHasError = false
-    private var waterReminderIntervalItems: [NSMenuItem] = []
-    private var waterReminderTimer: Timer?
-    private var nextWaterReminderDate: Date?
-    private var waterReminderEnabled = false
-    private var waterReminderIntervalMinutes = 60
-    private var providerSwitchInProgress = false
-    private var providerRefreshInProgress = false
-    private var providerRefreshGeneration = 0
-    private var providerRefreshTimer: Timer?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.accessory)
-        loadWaterReminderPreferences()
         configureStatusItem()
         configureMenu()
         configureClients()
         client.start()
-        deepSeekClient.start()
-        autoUpdater.canUpdate = { [weak self] in self?.providerSwitchInProgress == false }
         autoUpdater.start()
-        startProviderMonitoring()
         refreshGeminiQuota()
-        if waterReminderEnabled {
-            resetWaterReminderSchedule()
-        }
     }
 
     private func configureClients() {
@@ -1085,31 +607,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             self.renderCurrentQuota()
         }
         client.onStateChange = { [weak self] state in self?.render(state) }
-        deepSeekClient.onSnapshot = { [weak self] snapshot in
-            self?.latestDeepSeekSnapshot = snapshot
-            self?.deepSeekHasError = false
-            self?.renderCurrentQuota()
-        }
-        deepSeekClient.onStateChange = { [weak self] state in self?.render(state) }
-    }
-
-    private func startProviderMonitoring() {
-        guard providerRefreshTimer == nil else { return }
-        refreshCurrentProvider()
-        providerRefreshTimer = Timer(timeInterval: 15, repeats: true) { [weak self] _ in
-            self?.refreshCurrentProvider()
-        }
-        if let providerRefreshTimer { RunLoop.main.add(providerRefreshTimer, forMode: .common) }
     }
 
     func applicationWillTerminate(_ notification: Notification) {
         geminiRefreshTimer?.invalidate()
-        waterReminderTimer?.invalidate()
-        providerRefreshTimer?.invalidate()
-        hydrationOverlay.stop()
         autoUpdater.stop()
         client.stop()
-        deepSeekClient.stop()
     }
 
     private func configureStatusItem() {
@@ -1117,34 +620,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         statusItem.isVisible = true
         guard let button = statusItem.button else { return }
         button.title = "…·↻—"
-        button.toolTip = "Codex 模型与剩余额度"
+        button.toolTip = "OpenAI 剩余额度"
     }
 
     private func configureMenu() {
         let menu = NSMenu()
         menu.delegate = self
-        let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "—"
-        let title = NSMenuItem(title: "Codex 额度 · v\(version)", action: nil, keyEquivalent: "")
-        title.isEnabled = false
-        menu.addItem(title)
-        menu.addItem(.separator())
-
-        configureProviderMenu()
-        menu.addItem(providerRootItem)
-        menu.addItem(providerSectionSeparatorItem)
-
         [openAIQuotaTitleItem, fiveHourItem, weekItem, resetCreditsItem,
-         deepSeekQuotaTitleItem, deepSeekBalanceItem,
-         openAIUpdateItem, deepSeekUpdateItem].forEach { $0.isEnabled = false }
+         openAIUpdateItem].forEach { $0.isEnabled = false }
         menu.addItem(openAIQuotaTitleItem)
         menu.addItem(fiveHourItem)
         menu.addItem(weekItem)
         menu.addItem(resetCreditsItem)
         menu.addItem(openAIUpdateItem)
-        menu.addItem(deepSeekSectionSeparatorItem)
-        menu.addItem(deepSeekQuotaTitleItem)
-        menu.addItem(deepSeekBalanceItem)
-        menu.addItem(deepSeekUpdateItem)
         if agy != nil {
             menu.addItem(.separator())
             menu.addItem(withTitle: "Gemini", action: nil, keyEquivalent: "")
@@ -1157,144 +645,51 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         usageItem.target = self
         menu.addItem(usageItem)
 
-        let tiboItem = NSMenuItem(title: "打开 Tibo 的 X 主页", action: #selector(openTiboProfile), keyEquivalent: "")
-        tiboItem.target = self
-        menu.addItem(tiboItem)
-
-        menu.addItem(.separator())
-
-        configureWaterReminderMenu()
-        menu.addItem(waterReminderRootItem)
-        menu.addItem(.separator())
-
         let quitItem = NSMenuItem(title: "退出", action: #selector(quit), keyEquivalent: "q")
         quitItem.target = self
         menu.addItem(quitItem)
 
         statusItem.menu = menu
-        updateProviderMenu()
         updateQuotaVisibility()
-    }
-
-    private func configureProviderMenu() {
-        let submenu = NSMenu(title: "模型供应商")
-        for title in ["同时切换近 7 日未归档会话", "将重启 Codex，中断运行中的任务"] {
-            let hint = NSMenuItem(title: title, action: nil, keyEquivalent: "")
-            hint.isEnabled = false
-            submenu.addItem(hint)
-        }
-        submenu.addItem(.separator())
-        providerItems = Dictionary(uniqueKeysWithValues: CodexProvider.allCases.enumerated().map { index, provider in
-            let item = NSMenuItem(
-                title: provider.displayName,
-                action: #selector(selectProvider(_:)),
-                keyEquivalent: ""
-            )
-            item.target = self
-            item.tag = index
-            submenu.addItem(item)
-            return (provider, item)
-        })
-        providerStatusItem.isEnabled = false
-        submenu.addItem(providerStatusItem)
-        providerRootItem.submenu = submenu
-    }
-
-    private func configureWaterReminderMenu() {
-        let submenu = NSMenu(title: "喝水提醒")
-        waterReminderToggleItem.target = self
-        waterReminderToggleItem.action = #selector(toggleWaterReminder)
-        submenu.addItem(waterReminderToggleItem)
-        submenu.addItem(.separator())
-
-        let intervalTitle = NSMenuItem(title: "提醒间隔", action: nil, keyEquivalent: "")
-        intervalTitle.isEnabled = false
-        submenu.addItem(intervalTitle)
-        waterReminderIntervalItems = [60, 90, 120].map { minutes in
-            let item = NSMenuItem(
-                title: "每 \(minutes) 分钟",
-                action: #selector(selectWaterReminderInterval(_:)),
-                keyEquivalent: ""
-            )
-            item.target = self
-            item.tag = minutes
-            submenu.addItem(item)
-            return item
-        }
-        submenu.addItem(.separator())
-        nextWaterReminderItem.isEnabled = false
-        submenu.addItem(nextWaterReminderItem)
-        waterReminderRootItem.submenu = submenu
-        updateWaterReminderMenu()
     }
 
     private func renderCurrentQuota() {
         updateQuotaVisibility()
         if let latestSnapshot { render(latestSnapshot) }
-        if let latestDeepSeekSnapshot { render(latestDeepSeekSnapshot) }
         updateStatusTitle()
     }
 
     private func updateQuotaVisibility() {
-        let showDeepSeek = currentProvider == .deepseek || latestDeepSeekSnapshot != nil
         fiveHourItem.isHidden = latestSnapshot?.fiveHour == nil
         weekItem.isHidden = latestSnapshot?.weekly == nil
         openAIUpdateItem.isHidden = latestSnapshot != nil && !openAIHasError
-        deepSeekSectionSeparatorItem.isHidden = !showDeepSeek
-        deepSeekQuotaTitleItem.isHidden = !showDeepSeek
-        deepSeekBalanceItem.isHidden = !showDeepSeek
-        deepSeekUpdateItem.isHidden = !showDeepSeek
-            || (latestDeepSeekSnapshot != nil && !deepSeekHasError)
-        updateUsageItem()
-    }
-
-    private func updateUsageItem() {
-        guard let provider = currentProvider else {
-            usageItem.title = "打开 Codex 用量页面"
-            usageItem.isEnabled = false
-            return
-        }
-        usageItem.title = provider.usagePageTitle
-        usageItem.isEnabled = provider.usagePageURL != nil
+        resetCreditsItem.isHidden = latestSnapshot?.resetCreditsCount == nil
     }
 
     private func updateStatusTitle() {
-        switch currentProvider {
-        case .deepseek:
-            if let snapshot = latestDeepSeekSnapshot {
-                statusItem.button?.title = snapshot.displayText
-            } else {
-                statusItem.button?.title = deepSeekHasError ? "⚠︎" : "…"
-            }
-        case nil:
-            statusItem.button?.title = "—"
-        case .official:
-            let openAIText: String
-            if let snapshot = latestSnapshot {
-                let percentages = [snapshot.fiveHour, snapshot.weekly]
-                    .compactMap { $0?.remainingPercent }
-                    .map(String.init)
-                openAIText = percentages.isEmpty ? "—" : "\(percentages.joined(separator: "/"))%"
-            } else {
-                openAIText = openAIHasError ? "⚠︎" : "…"
-            }
-            let resets = latestSnapshot?.resetCreditsCount.map(String.init) ?? "—"
-            statusItem.button?.title = "\(openAIText)·↻\(resets)"
+        let openAIText: String
+        if let snapshot = latestSnapshot {
+            let percentages = [snapshot.fiveHour, snapshot.weekly]
+                .compactMap { $0?.remainingPercent }
+                .map(String.init)
+            openAIText = percentages.isEmpty ? "—" : "\(percentages.joined(separator: "/"))%"
+        } else {
+            openAIText = openAIHasError ? "⚠︎" : "…"
         }
-        let failed = currentProvider == .official ? openAIHasError
-            : currentProvider == .deepseek ? deepSeekHasError : false
+        let resets = latestSnapshot?.resetCreditsCount.map(String.init) ?? "—"
+        statusItem.button?.title = "\(openAIText)·↻\(resets)"
+        let failed = openAIHasError
         if failed {
             let title = statusItem.button?.title ?? ""
             if !title.hasPrefix("⚠︎") { statusItem.button?.title = "⚠︎ \(title)" }
         }
-        let hasCachedData = currentProvider == .official ? latestSnapshot != nil : latestDeepSeekSnapshot != nil
+        let hasCachedData = latestSnapshot != nil
         statusItem.button?.toolTip = failed
             ? (hasCachedData ? "读取失败，当前显示上次数据" : "读取失败，正在等待有效数据")
-            : "Codex 模型与剩余额度"
+            : "OpenAI 剩余额度"
     }
 
     private func render(_ snapshot: RateLimitSnapshot) {
-        updateQuotaVisibility()
         fiveHourItem.title = detailTitle(label: "5 小时", window: snapshot.fiveHour)
         weekItem.title = detailTitle(label: "一周", window: snapshot.weekly)
         if let count = snapshot.resetCreditsCount {
@@ -1307,15 +702,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             weekItem.title += "（上次数据）"
             resetCreditsItem.title += "（上次数据）"
         }
-        updateQuotaVisibility()
-        updateStatusTitle()
-    }
-
-    private func render(_ snapshot: DeepSeekBalanceSnapshot) {
-        deepSeekBalanceItem.title = "余额：\(snapshot.displayText)"
-        if deepSeekHasError { deepSeekBalanceItem.title += "（上次数据）" }
-        updateQuotaVisibility()
-        updateStatusTitle()
     }
 
     private func render(_ state: CodexRateLimitClient.State) {
@@ -1329,28 +715,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             openAIUpdateItem.title = "OpenAI：\(message)"
         }
         renderCurrentQuota()
-    }
-
-    private func render(_ state: DeepSeekBalanceClient.State) {
-        switch state {
-        case .starting:
-            deepSeekUpdateItem.title = "DeepSeek：读取中…"
-        case .ready:
-            break
-        case .error(let message):
-            deepSeekHasError = true
-            deepSeekUpdateItem.title = "DeepSeek：\(concise(message))"
-        }
-        renderCurrentQuota()
-    }
-
-    private func concise(_ message: String, limit: Int = 90) -> String {
-        let normalized = message
-            .split(whereSeparator: \.isNewline)
-            .map(String.init)
-            .last(where: { !$0.trimmingCharacters(in: .whitespaces).isEmpty })?
-            .trimmingCharacters(in: .whitespacesAndNewlines) ?? "操作失败"
-        return normalized.count <= limit ? normalized : String(normalized.prefix(limit)) + "…"
     }
 
     private func detailTitle(label: String, window: RateLimitWindow?) -> String {
@@ -1372,132 +736,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let remainingHours = hours % 24
         if remainingHours == 0 { return "\(days) 天" }
         return "\(days) 天 \(remainingHours) 小时"
-    }
-
-    private lazy var timeFormatter: DateFormatter = {
-        let formatter = DateFormatter()
-        formatter.locale = Locale(identifier: "zh_CN")
-        formatter.dateFormat = "HH:mm"
-        return formatter
-    }()
-
-    private lazy var dateFormatter: DateFormatter = {
-        let formatter = DateFormatter()
-        formatter.locale = Locale(identifier: "zh_CN")
-        formatter.dateFormat = "M月d日 HH:mm"
-        return formatter
-    }()
-
-    private func loadWaterReminderPreferences() {
-        let defaults = UserDefaults.standard
-        waterReminderEnabled = defaults.bool(forKey: WaterReminderDefaults.enabled)
-        let savedInterval = defaults.integer(forKey: WaterReminderDefaults.intervalMinutes)
-        waterReminderIntervalMinutes = [60, 90, 120].contains(savedInterval) ? savedInterval : 60
-    }
-
-    private func resetWaterReminderSchedule() {
-        nextWaterReminderDate = nextReminderBoundary(after: Date())
-        scheduleWaterReminderTimer()
-        updateWaterReminderMenu()
-    }
-
-    private func scheduleWaterReminderTimer() {
-        waterReminderTimer?.invalidate()
-        waterReminderTimer = nil
-        guard waterReminderEnabled, let nextWaterReminderDate else { return }
-
-        let timer = Timer(
-            fireAt: nextWaterReminderDate,
-            interval: 0,
-            target: self,
-            selector: #selector(waterReminderTimerFired),
-            userInfo: nil,
-            repeats: false
-        )
-        RunLoop.main.add(timer, forMode: .common)
-        waterReminderTimer = timer
-    }
-
-    private func nextReminderBoundary(after date: Date) -> Date {
-        let calendar = Calendar.current
-        var components = calendar.dateComponents([.year, .month, .day, .hour, .minute], from: date)
-        components.second = 0
-        components.nanosecond = 0
-        if waterReminderIntervalMinutes == 90, (components.minute ?? 0) < 30 {
-            components.minute = 30
-            return calendar.date(from: components) ?? date.addingTimeInterval(30 * 60)
-        }
-
-        components.minute = 0
-        let hourStart = calendar.date(from: components) ?? date
-        return calendar.date(byAdding: .hour, value: 1, to: hourStart)
-            ?? date.addingTimeInterval(30 * 60)
-    }
-
-    private func updateWaterReminderMenu() {
-        waterReminderRootItem.title = waterReminderEnabled ? "喝水提醒：已开启" : "喝水提醒：已关闭"
-        waterReminderToggleItem.title = waterReminderEnabled ? "关闭喝水提醒" : "开启喝水提醒"
-        waterReminderToggleItem.state = .off
-        waterReminderIntervalItems.forEach {
-            $0.state = $0.tag == waterReminderIntervalMinutes ? .on : .off
-        }
-        if waterReminderEnabled, let nextWaterReminderDate {
-            let text = Calendar.current.isDateInToday(nextWaterReminderDate)
-                ? timeFormatter.string(from: nextWaterReminderDate)
-                : dateFormatter.string(from: nextWaterReminderDate)
-            nextWaterReminderItem.title = "下次提醒：\(text)"
-        } else {
-            nextWaterReminderItem.title = "下次提醒：—"
-        }
-    }
-
-    @objc private func toggleWaterReminder() {
-        waterReminderEnabled.toggle()
-        UserDefaults.standard.set(waterReminderEnabled, forKey: WaterReminderDefaults.enabled)
-        if waterReminderEnabled {
-            resetWaterReminderSchedule()
-        } else {
-            waterReminderTimer?.invalidate()
-            waterReminderTimer = nil
-            nextWaterReminderDate = nil
-            hydrationOverlay.stop()
-            updateWaterReminderMenu()
-        }
-    }
-
-    @objc private func selectWaterReminderInterval(_ sender: NSMenuItem) {
-        guard [60, 90, 120].contains(sender.tag) else { return }
-        waterReminderIntervalMinutes = sender.tag
-        UserDefaults.standard.set(sender.tag, forKey: WaterReminderDefaults.intervalMinutes)
-        if waterReminderEnabled {
-            resetWaterReminderSchedule()
-        } else {
-            updateWaterReminderMenu()
-        }
-    }
-
-    @objc private func waterReminderTimerFired() {
-        waterReminderTimer = nil
-        guard waterReminderEnabled else { return }
-
-        let now = Date()
-        let scheduledDate = nextWaterReminderDate ?? now
-        let interval = TimeInterval(waterReminderIntervalMinutes * 60)
-        var followingDate = scheduledDate.addingTimeInterval(interval)
-        while followingDate <= now {
-            followingDate = followingDate.addingTimeInterval(interval)
-        }
-        nextWaterReminderDate = followingDate
-        scheduleWaterReminderTimer()
-        updateWaterReminderMenu()
-
-        // If the Mac was asleep and missed the boundary, skip the stale reminder
-        // instead of showing it at a non-:00/:30 time after wake.
-        guard now.timeIntervalSince(scheduledDate) <= 60 else { return }
-
-        hydrationOverlay.show(duration: 30) { [weak self] in
-            self?.updateWaterReminderMenu()
-        }
     }
 
     private func refreshGeminiQuota() {
@@ -1548,132 +786,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if let timer = geminiRefreshTimer, timer.fireDate <= Date() {
             refreshGeminiQuota()
         }
-        refreshCurrentProvider()
         renderCurrentQuota()
     }
 
-    private func refreshCurrentProvider() {
-        guard !providerSwitchInProgress, !providerRefreshInProgress else { return }
-        providerRefreshInProgress = true
-        let generation = providerRefreshGeneration
-        providerSwitcher.refresh { [weak self] result in
-            guard let self else { return }
-            self.providerRefreshInProgress = false
-            guard !self.providerSwitchInProgress, generation == self.providerRefreshGeneration else { return }
-            switch result {
-            case .success(let status):
-                self.currentProvider = status.current
-                self.availableProviders = status.available
-                self.deepSeekClient.setActive(status.current == .deepseek)
-                self.providerStatusItem.title = "当前渠道暂不支持，请选择其他渠道"
-                self.providerStatusItem.isHidden = status.current != nil
-            case .failure(let error):
-                self.currentProvider = nil
-                self.deepSeekClient.setActive(false)
-                self.providerStatusItem.title = self.concise(error.localizedDescription)
-                self.providerStatusItem.isHidden = false
-            }
-            self.updateProviderMenu()
-            self.renderCurrentQuota()
-        }
-    }
-
-    private func updateProviderMenu(isSwitching: Bool = false) {
-        let title = currentProvider?.menuName ?? "无法识别"
-        providerRootItem.title = "当前模型：\(title)"
-        let showProviderSwitcher = currentProvider == nil || availableProviders.count > 1
-        providerRootItem.isHidden = !showProviderSwitcher
-        providerSectionSeparatorItem.isHidden = !showProviderSwitcher
-        providerItems.forEach { provider, item in
-            item.state = provider == currentProvider ? .on : .off
-            item.isEnabled = !isSwitching && !providerSwitchInProgress && !autoUpdater.isInstalling
-            item.isHidden = !availableProviders.contains(provider)
-        }
-    }
-
-    @objc private func selectProvider(_ sender: NSMenuItem) {
-        guard CodexProvider.allCases.indices.contains(sender.tag) else { return }
-        guard !providerSwitchInProgress else { return }
-        guard !autoUpdater.isInstalling else {
-            providerStatusItem.title = "正在安装更新，请稍后切换渠道"
-            providerStatusItem.isHidden = false
-            return
-        }
-        providerSwitchInProgress = true
-        providerRefreshGeneration += 1
-        let provider = CodexProvider.allCases[sender.tag]
-        providerStatusItem.title = "正在退出 Codex 并切换近 7 日会话…"
-        providerStatusItem.isHidden = false
-        updateProviderMenu(isSwitching: true)
-        let applications = NSRunningApplication.runningApplications(withBundleIdentifier: "com.openai.codex")
-        let applicationURL = applications.first?.bundleURL
-        applications.forEach { $0.terminate() }
-        waitForCodexExit(deadline: Date().addingTimeInterval(20)) { [weak self] exited in
-            guard let self else { return }
-            guard exited else {
-                self.providerSwitchInProgress = false
-                self.providerStatusItem.title = "Codex 尚未退出，切换已取消"
-                self.updateProviderMenu()
-                return
-            }
-            self.providerSwitcher.activate(provider) { [weak self] result in
-                guard let self else { return }
-                self.providerSwitchInProgress = false
-                switch result {
-                case .success(let output):
-                    self.currentProvider = provider
-                    self.availableProviders.insert(provider)
-                    self.deepSeekClient.setActive(provider == .deepseek)
-                    let data = output.data(using: .utf8) ?? Data()
-                    let info = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
-                    let count = (info?["eligible"] as? Int).map(String.init) ?? "—"
-                    self.providerStatusItem.title = "近 7 日 \(count) 个会话已切换"
-                    self.providerStatusItem.isHidden = false
-                    self.updateProviderMenu()
-                    self.renderCurrentQuota()
-                case .failure(let error):
-                    self.providerStatusItem.title = "切换失败：\(self.concise(error.localizedDescription, limit: 70))"
-                    self.providerStatusItem.isHidden = false
-                    self.updateProviderMenu()
-                }
-                if let applicationURL { self.reopenCodex(at: applicationURL) }
-            }
-        }
-    }
-
-    private func waitForCodexExit(deadline: Date, completion: @escaping (Bool) -> Void) {
-        if NSRunningApplication.runningApplications(withBundleIdentifier: "com.openai.codex").isEmpty {
-            completion(true)
-            return
-        }
-        guard Date() < deadline else { completion(false); return }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
-            self?.waitForCodexExit(deadline: deadline, completion: completion)
-        }
-    }
-
-    private func reopenCodex(at applicationURL: URL) {
-        let configuration = NSWorkspace.OpenConfiguration()
-        configuration.activates = true
-        NSWorkspace.shared.openApplication(at: applicationURL, configuration: configuration) { [weak self] _, error in
-            DispatchQueue.main.async {
-                if error != nil {
-                    self?.providerStatusItem.title = "请手动重开 Codex"
-                    self?.providerStatusItem.isHidden = false
-                }
-            }
-        }
-    }
-
     @objc private func openUsagePage() {
-        guard let url = currentProvider?.usagePageURL else { return }
+        guard let url = URL(string: "https://chatgpt.com/codex/settings/usage") else { return }
         NSWorkspace.shared.open(url)
-    }
-
-    @objc private func openTiboProfile() {
-        if let url = URL(string: "https://x.com/thsottiaux") {
-            NSWorkspace.shared.open(url)
-        }
     }
 
     @objc private func quit() {
@@ -1683,18 +801,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
 enum CodexQuotaBarMain {
     static func runSelfTest() {
-        let balanceFixture = Data(#"""
-        {"is_available":true,"balance_infos":[{"currency":"USD","total_balance":"1.50","granted_balance":"0.00","topped_up_balance":"1.50"},{"currency":"CNY","total_balance":"88.57","granted_balance":"0.00","topped_up_balance":"88.57"}]}
-        """#.utf8)
-        guard let balance = DeepSeekBalanceClient.parseBalance(balanceFixture),
-              balance.currency == "CNY",
-              balance.displayText == "¥88.57",
-              DeepSeekBalanceClient.parseBalance(Data(#"{"balance_infos":[]}"#.utf8)) == nil,
-              CodexProvider.allCases.allSatisfy({ $0.usagePageURL != nil }) else {
-            fputs("SELF_TEST_DEEPSEEK_BALANCE_FAILED\n", stderr)
-            exit(1)
-        }
-
         let client = CodexRateLimitClient()
         var finished = false
         client.onSnapshot = { snapshot, _ in
@@ -1726,43 +832,10 @@ enum CodexQuotaBarMain {
             runSelfTest()
             return
         }
-        if CommandLine.arguments.contains("--deepseek-balance-test") {
-            runDeepSeekBalanceTest()
-            return
-        }
         let app = NSApplication.shared
         let delegate = AppDelegate()
         app.delegate = delegate
         app.run()
-    }
-
-    /// Real end-to-end check of the DeepSeek balance path (uses the local vault key).
-    static func runDeepSeekBalanceTest() {
-        let client = DeepSeekBalanceClient()
-        var finished = false
-        client.onSnapshot = { snapshot in
-            print("DEEPSEEK_BALANCE_OK \(snapshot.displayText)")
-            finished = true
-            CFRunLoopStop(CFRunLoopGetMain())
-        }
-        client.onStateChange = { state in
-            if case .error(let message) = state {
-                fputs("DEEPSEEK_BALANCE_ERROR \(message)\n", stderr)
-                finished = false
-                CFRunLoopStop(CFRunLoopGetMain())
-            }
-        }
-        client.start()
-        client.setActive(true)
-        DispatchQueue.main.asyncAfter(deadline: .now() + 30) {
-            if !finished {
-                fputs("DEEPSEEK_BALANCE_TIMEOUT\n", stderr)
-                CFRunLoopStop(CFRunLoopGetMain())
-            }
-        }
-        CFRunLoopRun()
-        client.stop()
-        exit(finished ? 0 : 1)
     }
 
 }
