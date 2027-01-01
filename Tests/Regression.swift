@@ -133,8 +133,17 @@ func testQuotaMenu() {
     require(delegate.fiveHourItem.isHidden && !delegate.weekItem.isHidden
             && delegate.weekItem.title.contains("93%") && delegate.resetCreditsItem.title.contains("0"),
             "Weekly-only quota rendered incorrectly")
-    require(delegate.statusItem.menu?.items.allSatisfy { !$0.hasSubmenu } == true,
-            "Unexpected submenu in quota menu")
+    let items = delegate.statusItem.menu!.items
+    require(items.filter { $0.hasSubmenu } == [delegate.waterReminderRootItem]
+            && delegate.waterReminderIntervalItems.map { $0.tag } == [60, 90, 120],
+            "Only the water reminder should have a submenu")
+    require(items.contains { $0.action == #selector(AppDelegate.openTiboProfile) && $0.target === delegate },
+            "Tibo profile link missing")
+    delegate.waterReminderEnabled = true
+    delegate.resetWaterReminderSchedule()
+    require(delegate.waterReminderTimer?.isValid == true && delegate.nextWaterReminderDate! > Date(),
+            "Reminder did not schedule")
+    delegate.waterReminderTimer?.invalidate()
     delegate.client.onStateChange?(.error("fixture offline"))
     delegate.renderCurrentQuota()
     require(delegate.weekItem.title.contains("上次数据")
